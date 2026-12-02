@@ -18,6 +18,11 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 PROJECT = os.environ.get("GCP_PROJECT", "seoai-479305")
+MONITORED_PROJECTS = [
+    p.strip()
+    for p in os.environ.get("GCP_PROJECTS", "glideproduction,seoai-479305").split(",")
+    if p.strip()
+]
 PG_CONN = os.environ["PG_CONN"]
 CH_HOST = os.environ["CH_HOST"]
 CH_USER = os.environ["CH_USER"]
@@ -123,7 +128,7 @@ _BAD_ENDPOINT_MIN_REQUESTS = 3
 _BAD_ENDPOINT_ERROR_FRACTION = 0.5
 
 
-def _service_log_signals(log_client, service_name):
+def _service_log_signals(log_client, service_name, region):
     """One Cloud Logging query per service, covering this collection window,
     producing two "deeper than aggregate 5xx rate" signals:
       - error_log_count: app-level ERROR+ log lines with no 5xx attached — the
@@ -142,6 +147,7 @@ def _service_log_signals(log_client, service_name):
     flt = (
         f'resource.type="cloud_run_revision" '
         f'AND resource.labels.service_name="{service_name}" '
+        f'AND resource.labels.location="{region}" '
         f'AND (httpRequest.status>0 OR severity>=ERROR) '
         f'AND timestamp>="{since}" AND timestamp<="{until}"'
     )
@@ -179,9 +185,9 @@ def _service_log_signals(log_client, service_name):
     return error_log_count, bad_endpoints
 
 
-def fetch_run_service_metrics(client, service_name, region, log_client=None):
+def fetch_run_service_metrics(client, project, service_name, region, log_client=None):
     """Returns dict of metrics for a Cloud Run service."""
-    project_name = f"projects/{PROJECT}"
+    project_name = f"projects/{project}"
     rf = (
         f'resource.type="cloud_run_revision" '
         f'AND resource.labels.service_name="{service_name}" '
@@ -268,12 +274,12 @@ def fetch_run_service_metrics(client, service_name, region, log_client=None):
 
     if log_client is not None:
         result["error_log_count"], result["bad_endpoints"] = _service_log_signals(
-            log_client, service_name)
+            log_client, service_name, region)
 
     return result
 
 
-def fetch_run_job_metrics(executions_client, job_name, region, duration_baseline_ms=None):
+def fetch_run_job_metrics(executions_client, project, job_name, region, duration_baseline_ms=None):
     """Returns dict of metrics for a Cloud Run job — its most recent execution via
     the Cloud Run Admin API. Deterministic regardless of when the job last ran
     (the old Cloud Monitoring window approach returned NULLs for any job that
@@ -292,13 +298,15 @@ def fetch_run_job_metrics(executions_client, job_name, region, duration_baseline
     }
 
     try:
-        parent = f"projects/{PROJECT}/locations/{region}/jobs/{job_name}"
+        parent = f"projects/{project}/locations/{region}/jobs/{job_name}"
         # API returns executions newest-first; only need the most recent one.
         # Empty result (0 executions) here usually means job_name/region is wrong —
         # log so mis-registered jobs (see registered_services) surface instead of
         # silently staying blank forever.
         found_any = False
-        for execution in executions_client.list_executions(parent=parent):
+        executions_iter = iter(executions_client.list_executions(parent=parent))
+        execution = next(executions_iter, None)
+        if execution is not None:
             found_any = True
             start = execution.start_time or execution.create_time
             if execution.completion_time:
@@ -309,28 +317,36 @@ def fetch_run_job_metrics(executions_client, job_name, region, duration_baseline
                 else:
                     result["job_status"] = "succeeded"
                 result["job_exit_code"] = 0 if result["job_status"] == "succeeded" else 1
-                # Actual time the job finished running — distinct from collected_at
-                # (when Control Tower scraped this), which can be much more recent
-                # than the job's own last run for infrequently-scheduled jobs.
                 result["job_last_execution_at"] = execution.completion_time
                 if start:
                     result["job_duration_ms"] = int(
                         (execution.completion_time - start).total_seconds() * 1000)
             else:
-                # Still running (or queued to start). Floor of 15 minutes so a job
-                # with little/no history, or one that normally finishes in seconds,
-                # isn't flagged "stuck" the moment it takes a couple of minutes.
-                # NOW is captured once at script start, but this collection loop runs
-                # for several minutes — a job that started after NOW (but before its
-                # turn in the loop) would otherwise show a nonsensical negative value.
+                # Still running (or queued to start). If DB has no 14d baseline yet
+                # (e.g. brand-new project/job), derive a baseline from up to 5 recent
+                # completed executions already in this list_executions response so
+                # long-running jobs (2-4h) are never falsely flagged as "stuck".
+                baseline_ms = duration_baseline_ms
+                if not baseline_ms:
+                    prev_durations = []
+                    for prev in executions_iter:
+                        p_start = prev.start_time or prev.create_time
+                        if prev.completion_time and p_start:
+                            prev_durations.append(
+                                int((prev.completion_time - p_start).total_seconds() * 1000)
+                            )
+                            if len(prev_durations) >= 5:
+                                break
+                    if prev_durations:
+                        baseline_ms = max(prev_durations)
                 elapsed_ms = max(0, int((NOW - start).total_seconds() * 1000)) if start else None
-                stuck_threshold_ms = max(900_000, (duration_baseline_ms or 0) * 3)
-                result["job_status"] = (
-                    "stuck" if elapsed_ms is not None and elapsed_ms > stuck_threshold_ms
-                    else "running")
+                if baseline_ms and elapsed_ms is not None:
+                    stuck_threshold_ms = max(900_000, baseline_ms * 3)
+                    result["job_status"] = "stuck" if elapsed_ms > stuck_threshold_ms else "running"
+                else:
+                    result["job_status"] = "running"
                 result["job_duration_ms"] = elapsed_ms       # how long it's been running so far
                 result["job_last_execution_at"] = start      # when this (unfinished) run started
-            break
         if not found_any:
             log.warning(
                 "No executions found for job %s in %s — check registered_services.region "
@@ -695,83 +711,79 @@ ALL_RUN_REGIONS = [
 
 
 def auto_discover(pg_cur):
-    log.info("Auto-discovering Cloud Run services and jobs (all regions)...")
+    log.info("Auto-discovering Cloud Run services and jobs across %s (all regions)...", MONITORED_PROJECTS)
     run_client = run_v2.ServicesClient()
     jobs_client = run_v2.JobsClient()
 
-    # Fetch known services from DB
-    pg_cur.execute("SELECT service_name FROM control_tower.registered_services")
-    known = {r[0] for r in pg_cur.fetchall()}
+    for project in MONITORED_PROJECTS:
+        seen_rows = {}          # (project, name, platform, region) -> tuple
+        listing_complete = True # false if any listing call failed for this project
 
-    new_rows = []
-    notifications = []
-    seen_names = set()       # every service/job name actually listed this run
-    listing_complete = True  # false if any listing call failed — see below
-
-    # Services — auto-activated: newly deployed services should show up in
-    # Control Tower immediately, not sit invisibly until someone flips a flag.
-    # locations/- is a documented wildcard: one call lists every region at once,
-    # so this can never miss a region the way a hand-picked list could.
-    try:
-        for svc in run_client.list_services(parent=f"projects/{PROJECT}/locations/-"):
-            name = svc.name.split("/")[-1]
-            region = svc.name.split("/")[-3]
-            seen_names.add(name)
-            if name not in known and not name.startswith("ct-"):
-                new_rows.append((name, "cloud_run_service", region, "gcp", True))
-                notifications.append(f"service:{name} ({region})")
-    except Exception as e:
-        listing_complete = False
-        log.warning("Service discovery failed: %s", e)
-
-    # Jobs — no wildcard support on this API, so every real Cloud Run region is
-    # checked individually.
-    for region in ALL_RUN_REGIONS:
+        # Services — locations/- is a documented wildcard: one call lists every region at once.
         try:
-            for job in jobs_client.list_jobs(parent=f"projects/{PROJECT}/locations/{region}"):
-                name = job.name.split("/")[-1]
-                seen_names.add(name)
-                if name not in known and not name.startswith("ct-"):
-                    new_rows.append((name, "cloud_run_job", region, "gcp", True))
-                    notifications.append(f"job:{name} ({region})")
+            for svc in run_client.list_services(parent=f"projects/{project}/locations/-"):
+                name = svc.name.split("/")[-1]
+                region = svc.name.split("/")[-3]
+                if name.startswith("ct-"):
+                    continue
+                key = (project, name, "cloud_run_service", region)
+                seen_rows[key] = (project, name, "cloud_run_service", region, "gcp", True)
         except Exception as e:
-            # Some regions are permanently off-limits to this org (a resource-
-            # location org policy) — that's an expected "no jobs here", not a
-            # failure, and must not disable the cleanup step below every single
-            # run forever. Anything else is treated as a real failure.
-            if getattr(e, "reason", None) == "LOCATION_POLICY_VIOLATED":
-                log.info("Region %s unavailable (org location policy) — skipping", region)
-            else:
-                listing_complete = False
-                log.warning("Job discovery failed for %s: %s", region, e)
+            listing_complete = False
+            log.warning("[%s] Service discovery failed: %s", project, e)
 
-    if new_rows:
-        execute_values(
-            pg_cur,
-            """INSERT INTO control_tower.registered_services
-               (service_name, platform, region, cloud, active)
-               VALUES %s ON CONFLICT (service_name) DO NOTHING""",
-            new_rows,
-        )
-        log.info("Discovered %d new services/jobs: %s", len(new_rows), notifications)
+        # Jobs — no wildcard support on this API, so every real Cloud Run region is checked.
+        for region in ALL_RUN_REGIONS:
+            try:
+                for job in jobs_client.list_jobs(parent=f"projects/{project}/locations/{region}"):
+                    name = job.name.split("/")[-1]
+                    if name.startswith("ct-"):
+                        continue
+                    key = (project, name, "cloud_run_job", region)
+                    seen_rows[key] = (project, name, "cloud_run_job", region, "gcp", True)
+            except Exception as e:
+                if getattr(e, "reason", None) == "LOCATION_POLICY_VIOLATED":
+                    log.info("[%s] Region %s unavailable (org location policy) — skipping", project, region)
+                else:
+                    listing_complete = False
+                    log.warning("[%s] Job discovery failed for %s: %s", project, region, e)
 
-    # Retire services/jobs deleted from GCP so they stop showing on the dashboard.
-    # Only when EVERY listing call above succeeded — services (one wildcard call)
-    # and jobs (every region in ALL_RUN_REGIONS) — so real, live resources can
-    # never be marked inactive off incomplete information. A transient API error
-    # anywhere just skips cleanup for this run; the next hourly run retries.
-    if listing_complete:
-        pg_cur.execute(
-            """UPDATE control_tower.registered_services SET active = false
-               WHERE active = true AND cloud = 'gcp'
-                 AND platform IN ('cloud_run_service', 'cloud_run_job')
-                 AND NOT (service_name = ANY(%s))""",
-            (list(seen_names),),
-        )
-        if pg_cur.rowcount:
-            log.info("Marked %d deleted services/jobs inactive", pg_cur.rowcount)
-    else:
-        log.warning("Skipping deleted-service/job cleanup this run — listing was incomplete")
+        # Upsert every live (project, name, platform, region) — new ones are added and
+        # previously retired ones that were recreated in the same region are reactivated.
+        if seen_rows:
+            execute_values(
+                pg_cur,
+                """INSERT INTO control_tower.registered_services
+                   (gcp_project, service_name, platform, region, cloud, active)
+                   VALUES %s
+                   ON CONFLICT (gcp_project, service_name, platform, region)
+                   DO UPDATE SET active = true""",
+                list(seen_rows.values()),
+            )
+            log.info("[%s] Synced %d live Cloud Run services/jobs", project, len(seen_rows))
+
+        # Retire services/jobs deleted from this project/region so moving a job from
+        # us-central1 -> asia-south1 immediately retires us-central1 and keeps asia-south1.
+        if listing_complete:
+            pg_cur.execute(
+                """SELECT id, service_name, platform, region
+                   FROM control_tower.registered_services
+                   WHERE active = true AND cloud = 'gcp' AND gcp_project = %s
+                     AND platform IN ('cloud_run_service', 'cloud_run_job')""",
+                (project,),
+            )
+            stale_ids = [
+                row_id for row_id, name, platform, region in pg_cur.fetchall()
+                if (project, name, platform, region) not in seen_rows
+            ]
+            if stale_ids:
+                pg_cur.execute(
+                    "UPDATE control_tower.registered_services SET active = false WHERE id = ANY(%s)",
+                    (stale_ids,),
+                )
+                log.info("[%s] Marked %d deleted services/jobs inactive", project, pg_cur.rowcount)
+        else:
+            log.warning("[%s] Skipping deleted-service/job cleanup this run — listing was incomplete", project)
 
 
 # ─── Cloud Scheduler jobs (all targets, all regions) ──────────────────────────
@@ -800,71 +812,81 @@ def _scheduler_target(job):
 
 
 def collect_scheduler_status(pg_cur):
-    log.info("Checking Cloud Scheduler jobs (all targets, all regions)...")
+    log.info("Checking Cloud Scheduler jobs across %s (all targets, all regions)...", MONITORED_PROJECTS)
     client = scheduler_v1.CloudSchedulerClient()
-    rows = []
-    listing_complete = True
 
-    try:
-        regions = [loc.location_id for loc in
-                   client.list_locations({"name": f"projects/{PROJECT}"}).locations]
-    except Exception as e:
-        log.warning("Scheduler location listing failed, falling back to monitored regions: %s", e)
-        regions, listing_complete = MONITORED_REGIONS, False
+    for project in MONITORED_PROJECTS:
+        rows = []
+        seen_keys = set()
+        listing_complete = True
 
-    for region in regions:
-        parent = f"projects/{PROJECT}/locations/{region}"
         try:
-            for job in client.list_jobs(parent=parent):
-                target_type, target_name, uri = _scheduler_target(job)
-                name = job.name.split("/")[-1]
-                last_attempt = job.last_attempt_time if job.last_attempt_time else None
-                if last_attempt is None:
-                    status = "never run"
-                elif job.status.code == 0:
-                    status = "ok"
-                else:
-                    status = f"error (code {job.status.code})"
-                rows.append((name, job.schedule, uri, region, True, last_attempt, status, NOW,
-                             target_type, target_name, job.state.name, job.time_zone or None))
+            regions = [loc.location_id for loc in
+                       client.list_locations({"name": f"projects/{project}"}).locations]
         except Exception as e:
-            listing_complete = False
-            log.warning("Scheduler job listing failed for %s: %s", region, e)
+            log.warning("[%s] Scheduler location listing failed, falling back to monitored regions: %s", project, e)
+            regions, listing_complete = MONITORED_REGIONS, False
 
-    if rows:
-        execute_values(
-            pg_cur,
-            """INSERT INTO control_tower.scheduler_jobs
-               (scheduler_name, schedule, target_uri, region, active,
-                last_attempt_at, last_attempt_status, checked_at,
-                target_type, target_name, state, time_zone)
-               VALUES %s
-               ON CONFLICT (scheduler_name) DO UPDATE SET
-                   schedule = EXCLUDED.schedule,
-                   target_uri = EXCLUDED.target_uri,
-                   region = EXCLUDED.region,
-                   active = true,
-                   last_attempt_at = EXCLUDED.last_attempt_at,
-                   last_attempt_status = EXCLUDED.last_attempt_status,
-                   checked_at = EXCLUDED.checked_at,
-                   target_type = EXCLUDED.target_type,
-                   target_name = EXCLUDED.target_name,
-                   state = EXCLUDED.state,
-                   time_zone = EXCLUDED.time_zone""",
-            rows,
-        )
-        log.info("Upserted %d scheduler jobs across %d regions", len(rows), len(regions))
+        for region in regions:
+            parent = f"projects/{project}/locations/{region}"
+            try:
+                for job in client.list_jobs(parent=parent):
+                    target_type, target_name, uri = _scheduler_target(job)
+                    name = job.name.split("/")[-1]
+                    last_attempt = job.last_attempt_time if job.last_attempt_time else None
+                    if last_attempt is None:
+                        status = "never run"
+                    elif job.status.code == 0:
+                        status = "ok"
+                    else:
+                        status = f"error (code {job.status.code})"
+                    seen_keys.add((name, region))
+                    rows.append((project, name, job.schedule, uri, region, True, last_attempt, status, NOW,
+                                 target_type, target_name, job.state.name, job.time_zone or None))
+            except Exception as e:
+                listing_complete = False
+                log.warning("[%s] Scheduler job listing failed for %s: %s", project, region, e)
 
-    # Only retire schedulers when every region listed cleanly — a transient API
-    # error must not make live schedulers vanish from the dashboard.
-    if listing_complete:
-        pg_cur.execute(
-            """UPDATE control_tower.scheduler_jobs SET active = false
-               WHERE active AND NOT (scheduler_name = ANY(%s))""",
-            ([r[0] for r in rows],),
-        )
-        if pg_cur.rowcount:
-            log.info("Marked %d deleted scheduler jobs inactive", pg_cur.rowcount)
+        if rows:
+            execute_values(
+                pg_cur,
+                """INSERT INTO control_tower.scheduler_jobs
+                   (gcp_project, scheduler_name, schedule, target_uri, region, active,
+                    last_attempt_at, last_attempt_status, checked_at,
+                    target_type, target_name, state, time_zone)
+                   VALUES %s
+                   ON CONFLICT (gcp_project, scheduler_name, region) DO UPDATE SET
+                       schedule = EXCLUDED.schedule,
+                       target_uri = EXCLUDED.target_uri,
+                       active = true,
+                       last_attempt_at = EXCLUDED.last_attempt_at,
+                       last_attempt_status = EXCLUDED.last_attempt_status,
+                       checked_at = EXCLUDED.checked_at,
+                       target_type = EXCLUDED.target_type,
+                       target_name = EXCLUDED.target_name,
+                       state = EXCLUDED.state,
+                       time_zone = EXCLUDED.time_zone""",
+                rows,
+            )
+            log.info("[%s] Upserted %d scheduler jobs across %d regions", project, len(rows), len(regions))
+
+        if listing_complete:
+            pg_cur.execute(
+                """SELECT id, scheduler_name, region
+                   FROM control_tower.scheduler_jobs
+                   WHERE active = true AND gcp_project = %s""",
+                (project,),
+            )
+            stale_ids = [
+                row_id for row_id, name, region in pg_cur.fetchall()
+                if (name, region) not in seen_keys
+            ]
+            if stale_ids:
+                pg_cur.execute(
+                    "UPDATE control_tower.scheduler_jobs SET active = false WHERE id = ANY(%s)",
+                    (stale_ids,),
+                )
+                log.info("[%s] Marked %d deleted scheduler jobs inactive", project, pg_cur.rowcount)
 
 
 # ─── Missed-schedule detection ────────────────────────────────────────────────
@@ -886,35 +908,46 @@ def detect_missed_schedules(pg_cur):
     from zoneinfo import ZoneInfo
 
     pg_cur.execute("""
-        SELECT s.target_name, s.schedule, s.time_zone, h.job_last_execution_at
+        SELECT h.gcp_project, h.service_name, h.region, s.schedule, s.time_zone, h.job_last_execution_at
         FROM control_tower.scheduler_jobs s
         JOIN control_tower.service_health h
-            ON h.service_name = s.target_name AND h.collected_at = %s
+            ON h.gcp_project = s.gcp_project
+           AND h.service_name = s.target_name
+           AND h.platform = 'cloud_run_job'
+           AND h.collected_at = %s
+           AND (
+               s.target_uri LIKE '%%/locations/' || h.region || '/%%'
+               OR s.target_uri LIKE 'https://' || h.region || '-run.googleapis.com/%%'
+               OR h.region = s.region
+           )
         WHERE s.active AND s.target_type = 'cloud_run_job' AND s.schedule IS NOT NULL
+          AND (s.state IS NULL OR s.state = 'ENABLED')
           AND h.job_status NOT IN ('running', 'stuck')
     """, (NOW,))
 
     missed = []
-    for job_name, cron_expr, tz_name, last_exec in pg_cur.fetchall():
+    for project, job_name, region, cron_expr, tz_name, last_exec in pg_cur.fetchall():
         if not last_exec:
             continue  # never having run at all is already flagged separately
         try:
             tz = ZoneInfo(tz_name) if tz_name else datetime.timezone.utc
             expected_next = croniter(cron_expr, last_exec.astimezone(tz)).get_next(datetime.datetime)
         except Exception as e:
-            log.warning("Cron parse failed for %s (%r, tz=%r): %s", job_name, cron_expr, tz_name, e)
+            log.warning("Cron parse failed for %s/%s (%r, tz=%r): %s", project, job_name, cron_expr, tz_name, e)
             continue
         overdue_by = NOW - expected_next.astimezone(datetime.timezone.utc)
         if overdue_by > datetime.timedelta(minutes=CRON_GRACE_MINUTES):
-            missed.append(job_name)
+            missed.append((project, job_name, region))
 
     if missed:
-        pg_cur.execute(
-            """UPDATE control_tower.service_health SET job_status = 'missed'
-               WHERE service_name = ANY(%s) AND collected_at = %s""",
-            (missed, NOW),
-        )
-        log.info("Flagged %d job(s) as missed (schedule overdue): %s", len(missed), missed)
+        for project, job_name, region in set(missed):
+            pg_cur.execute(
+                """UPDATE control_tower.service_health SET job_status = 'missed'
+                   WHERE gcp_project = %s AND service_name = %s AND region = %s
+                     AND platform = 'cloud_run_job' AND collected_at = %s""",
+                (project, job_name, region, NOW),
+            )
+        log.info("Flagged %d job(s) as missed (schedule overdue): %s", len(set(missed)), sorted(set(missed)))
 
 
 # ─── Data freshness checker ──────────────────────────────────────────────────
@@ -1050,34 +1083,39 @@ def check_data_freshness(pg_cur, ch_client):
 # ─── Third-party API health from Cloud Logging ───────────────────────────────
 
 def collect_api_health(pg_cur):
-    log.info("Querying Cloud Logging for API health signals...")
-    log_client = gcp_logging.Client(project=PROJECT)
+    log.info("Querying Cloud Logging for API health signals across %s...", MONITORED_PROJECTS)
     rows = []
 
     window_start_str = WINDOW_START.strftime("%Y-%m-%dT%H:%M:%SZ")
     window_end_str = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    log_clients = {p: gcp_logging.Client(project=p) for p in MONITORED_PROJECTS}
     for provider, base_filter in API_LOG_FILTERS.items():
         full_filter = (
             f'{base_filter} '
             f'AND timestamp>="{window_start_str}" '
             f'AND timestamp<="{window_end_str}"'
         )
-        try:
-            entries = list(log_client.list_entries(
-                filter_=full_filter,
-                max_results=500,
-                order_by=gcp_logging.DESCENDING,
-            ))
-            error_count = len(entries)
+        total_errors = 0
+        any_ok = False
+        for project, log_client in log_clients.items():
+            try:
+                entries = list(log_client.list_entries(
+                    filter_=full_filter,
+                    max_results=500,
+                    order_by=gcp_logging.DESCENDING,
+                ))
+                total_errors += len(entries)
+                any_ok = True
+            except Exception as e:
+                log.warning("[%s] Cloud Logging query failed for %s: %s", project, provider, e)
+        if any_ok:
             rows.append((
                 provider, None, WINDOW_START, NOW,
-                None, error_count,
+                None, total_errors,
                 None, None,  # rate and latency calculated below
                 "cloud_logging", NOW,
             ))
-        except Exception as e:
-            log.warning("Cloud Logging query failed for %s: %s", provider, e)
 
     if rows:
         execute_values(
@@ -1094,19 +1132,18 @@ def collect_api_health(pg_cur):
 # ─── Main collection loop ────────────────────────────────────────────────────
 
 def _job_duration_baselines(pg_cur):
-    """Each job's own 14-day p95 duration, used as the "how long does this job
-    normally take" yardstick for stuck-run detection — a per-job baseline rather
-    than one guessed global cutoff, since a 3-minute sync job and a 45-minute
-    reconciliation job have very different definitions of "running too long"."""
+    """Each job's own 14-day p95 duration, keyed by (gcp_project, service_name, region),
+    used as the "how long does this job normally take" yardstick for stuck-run detection."""
     pg_cur.execute("""
-        SELECT service_name, percentile_cont(0.95) WITHIN GROUP (ORDER BY job_duration_ms)
+        SELECT gcp_project, service_name, region,
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY job_duration_ms)
         FROM control_tower.service_health
         WHERE platform = 'cloud_run_job' AND job_duration_ms IS NOT NULL
           AND job_status NOT IN ('running', 'stuck')
           AND collected_at >= NOW() - INTERVAL '14 days'
-        GROUP BY service_name
+        GROUP BY gcp_project, service_name, region
     """)
-    return {r[0]: r[1] for r in pg_cur.fetchall()}
+    return {(r[0], r[1], r[2]): r[3] for r in pg_cur.fetchall()}
 
 
 def _write_service_health_rows(pg_cur, rows):
@@ -1115,7 +1152,7 @@ def _write_service_health_rows(pg_cur, rows):
     execute_values(
         pg_cur,
         """INSERT INTO control_tower.service_health (
-            service_name, platform, region, collected_at,
+            gcp_project, service_name, platform, region, collected_at,
             request_count, error_count, error_rate_pct,
             p50_latency_ms, p95_latency_ms, p99_latency_ms,
             instance_count, job_exit_code, job_duration_ms, job_status,
@@ -1124,7 +1161,7 @@ def _write_service_health_rows(pg_cur, rows):
             ec2_instance_id, ec2_instance_state,
             error_log_count, bad_endpoints
         ) VALUES %s
-        ON CONFLICT (service_name, collected_at) DO UPDATE SET
+        ON CONFLICT (gcp_project, service_name, platform, region, collected_at) DO UPDATE SET
             request_count = EXCLUDED.request_count,
             error_count = EXCLUDED.error_count,
             error_rate_pct = EXCLUDED.error_rate_pct,
@@ -1133,6 +1170,7 @@ def _write_service_health_rows(pg_cur, rows):
             p99_latency_ms = EXCLUDED.p99_latency_ms,
             instance_count = EXCLUDED.instance_count,
             job_exit_code = EXCLUDED.job_exit_code,
+            job_duration_ms = EXCLUDED.job_duration_ms,
             job_status = EXCLUDED.job_status,
             job_last_execution_at = EXCLUDED.job_last_execution_at,
             error_log_count = EXCLUDED.error_log_count,
@@ -1154,28 +1192,32 @@ _SERVICE_HEALTH_FLUSH_EVERY = 5
 def collect_service_health(pg, pg_cur, services):
     monitoring_client = monitoring_v3.MetricServiceClient()
     executions_client = run_v2.ExecutionsClient()
-    log_client = gcp_logging.Client(project=PROJECT)
+    log_clients = {p: gcp_logging.Client(project=p) for p in MONITORED_PROJECTS}
     duration_baselines = _job_duration_baselines(pg_cur)
     rows = []
     total_written = 0
 
     for i, svc in enumerate(services):
+        gcp_project = svc["gcp_project"]
         service_name = svc["service_name"]
         platform = svc["platform"]
         region = svc["region"]
-        log.info("Collecting %s (%s, %s)", service_name, platform, region)
+        log.info("Collecting [%s] %s (%s, %s)", gcp_project, service_name, platform, region)
 
         if platform == "cloud_run_service":
-            metrics = fetch_run_service_metrics(monitoring_client, service_name, region, log_client)
+            log_client = log_clients.get(gcp_project) or gcp_logging.Client(project=gcp_project)
+            metrics = fetch_run_service_metrics(
+                monitoring_client, gcp_project, service_name, region, log_client)
         elif platform == "cloud_run_job":
-            metrics = fetch_run_job_metrics(executions_client, service_name, region,
-                                             duration_baselines.get(service_name))
+            metrics = fetch_run_job_metrics(
+                executions_client, gcp_project, service_name, region,
+                duration_baselines.get((gcp_project, service_name, region)))
         else:
             continue
 
         bad_endpoints = metrics.get("bad_endpoints")
         rows.append((
-            service_name, platform, region, NOW,
+            gcp_project, service_name, platform, region, NOW,
             metrics.get("request_count"),
             metrics.get("error_count"),
             metrics.get("error_rate_pct"),
@@ -1201,35 +1243,114 @@ def collect_service_health(pg, pg_cur, services):
     log.info("Upserted %d service_health rows", total_written)
 
 
+def ensure_multi_project_schema(pg_cur):
+    """Idempotent migration 023 guard: ensures gcp_project columns and composite
+    (gcp_project, name, platform, region) unique constraints exist before discovery."""
+    pg_cur.execute("""
+        ALTER TABLE control_tower.registered_services
+            ADD COLUMN IF NOT EXISTS gcp_project TEXT NOT NULL DEFAULT '';
+        UPDATE control_tower.registered_services
+            SET gcp_project = 'seoai-479305'
+            WHERE cloud = 'gcp' AND gcp_project = '';
+        ALTER TABLE control_tower.registered_services
+            DROP CONSTRAINT IF EXISTS registered_services_service_name_key;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'registered_services_project_name_platform_region_key'
+            ) THEN
+                ALTER TABLE control_tower.registered_services
+                    ADD CONSTRAINT registered_services_project_name_platform_region_key
+                    UNIQUE (gcp_project, service_name, platform, region);
+            END IF;
+        END $$;
+
+        ALTER TABLE control_tower.service_health
+            ADD COLUMN IF NOT EXISTS gcp_project TEXT NOT NULL DEFAULT '';
+        UPDATE control_tower.service_health
+            SET gcp_project = 'seoai-479305'
+            WHERE platform IN ('cloud_run_service', 'cloud_run_job') AND gcp_project = '';
+        ALTER TABLE control_tower.service_health
+            DROP CONSTRAINT IF EXISTS service_health_service_name_collected_at_key;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'service_health_project_name_platform_region_collected_key'
+            ) THEN
+                ALTER TABLE control_tower.service_health
+                    ADD CONSTRAINT service_health_project_name_platform_region_collected_key
+                    UNIQUE (gcp_project, service_name, platform, region, collected_at);
+            END IF;
+        END $$;
+        CREATE INDEX IF NOT EXISTS idx_service_health_proj_svc_reg_collected
+            ON control_tower.service_health (gcp_project, service_name, region, collected_at DESC);
+
+        ALTER TABLE control_tower.scheduler_jobs
+            ADD COLUMN IF NOT EXISTS gcp_project TEXT NOT NULL DEFAULT '';
+        UPDATE control_tower.scheduler_jobs
+            SET gcp_project = 'seoai-479305'
+            WHERE gcp_project = '';
+        ALTER TABLE control_tower.scheduler_jobs
+            DROP CONSTRAINT IF EXISTS scheduler_jobs_scheduler_name_key;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'scheduler_jobs_project_name_region_key'
+            ) THEN
+                ALTER TABLE control_tower.scheduler_jobs
+                    ADD CONSTRAINT scheduler_jobs_project_name_region_key
+                    UNIQUE (gcp_project, scheduler_name, region);
+            END IF;
+        END $$;
+    """)
+
+
 def main():
-    log.info("GCP Collector starting. Window: %s → %s", WINDOW_START, NOW)
+    log.info("GCP Collector starting. Projects: %s | Window: %s → %s",
+             MONITORED_PROJECTS, WINDOW_START, NOW)
 
     pg = pg_connect()
     ch = ch_connect()
 
     try:
         with pg.cursor() as cur:
-            # 1. Read active GCP services
+            # 0. Ensure migration 023 (multi-project + multi-region keys) is applied
+            ensure_multi_project_schema(cur)
+            pg.commit()
+
+            # 1. Auto-discover FIRST so newly created, moved (e.g. us-central1 -> asia-south1),
+            # or deleted services/jobs are reconciled immediately before metrics collection.
+            auto_discover(cur)
+            pg.commit()
+
+            # 2. Read active GCP services/jobs for monitored projects
             cur.execute(
-                "SELECT service_name, platform, region FROM control_tower.registered_services "
-                "WHERE active = true AND cloud = 'gcp'"
+                """SELECT gcp_project, service_name, platform, region
+                   FROM control_tower.registered_services
+                   WHERE active = true AND cloud = 'gcp'
+                     AND gcp_project = ANY(%s)""",
+                (MONITORED_PROJECTS,),
             )
             services = [
-                {"service_name": r[0], "platform": r[1], "region": r[2]}
+                {"gcp_project": r[0], "service_name": r[1], "platform": r[2], "region": r[3]}
                 for r in cur.fetchall()
             ]
-            log.info("Monitoring %d active GCP services/jobs", len(services))
+            log.info("Monitoring %d active GCP services/jobs across %s",
+                     len(services), MONITORED_PROJECTS)
             # Commit (closes this SELECT's transaction) before each phase below —
             # phases spend minutes making external API calls with no DB activity in
             # between, and idle_in_transaction_session_timeout=60s on this instance
             # kills the connection if that gap happens inside a still-open transaction.
             pg.commit()
 
-            # 2. Collect service health metrics (commits internally every few
+            # 3. Collect service health metrics (commits internally every few
             # services — see _SERVICE_HEALTH_FLUSH_EVERY)
             collect_service_health(pg, cur, services)
 
-            # 3. Poll status pages
+            # 4. Poll status pages
             poll_status_pages(cur)
             check_brightdata(cur)
             check_capsolver(cur)
@@ -1239,11 +1360,7 @@ def main():
             check_openai_keys(cur)
             pg.commit()
 
-            # 4. Auto-discover new services
-            auto_discover(cur)
-            pg.commit()
-
-            # 4b. Cloud Scheduler jobs with HTTP-direct targets (cron logic inside services)
+            # 4b. Cloud Scheduler jobs (all targets, all regions, all monitored projects)
             collect_scheduler_status(cur)
             pg.commit()
 

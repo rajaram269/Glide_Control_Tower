@@ -124,7 +124,7 @@ def collect_ec2_health(pg_cur):
                 cpu_utilization_pct, memory_utilization_pct, disk_utilization_pct,
                 ec2_instance_id, ec2_instance_state
             ) VALUES %s
-            ON CONFLICT (service_name, collected_at) DO UPDATE SET
+            ON CONFLICT (gcp_project, service_name, platform, region, collected_at) DO UPDATE SET
                 cpu_utilization_pct = EXCLUDED.cpu_utilization_pct,
                 memory_utilization_pct = EXCLUDED.memory_utilization_pct,
                 disk_utilization_pct = EXCLUDED.disk_utilization_pct,
@@ -165,7 +165,7 @@ def auto_discover_ec2(pg_cur):
             pg_cur,
             """INSERT INTO control_tower.registered_services
                (service_name, platform, region, cloud, active)
-               VALUES %s ON CONFLICT (service_name) DO NOTHING""",
+               VALUES %s ON CONFLICT (gcp_project, service_name, platform, region) DO NOTHING""",
             new_rows,
         )
 

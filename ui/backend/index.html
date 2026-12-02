@@ -116,7 +116,20 @@
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     thead { background: var(--bg); }
     thead th { padding: 12px 14px; text-align: left; font-size: 11px; font-weight: 500;
-               text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+               text-transform: uppercase; letter-spacing: .06em; color: var(--muted); white-space: nowrap; }
+    thead tr.filter-row { background: var(--raised); border-top: 1px solid var(--border); }
+    thead tr.filter-row th { padding: 6px 8px; text-transform: none; letter-spacing: 0; font-weight: 400; }
+    .col-filter { width: 100%; min-width: 72px; height: 28px; padding: 0 7px; font-size: 12px;
+                  font-family: inherit; color: var(--fg); background: var(--surface);
+                  border: 1px solid var(--border); border-radius: 6px; outline: none; }
+    .col-filter:focus { border-color: var(--accent); }
+    .col-filter.active { border-color: var(--accent); background: var(--accent-soft); }
+    .col-filter::placeholder { color: var(--faint); }
+    .filter-meta { display: flex; align-items: center; gap: 8px; }
+    .clear-filters-btn { height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px;
+                         border: 1px solid var(--border-strong); background: var(--surface);
+                         color: var(--fg-2); cursor: pointer; }
+    .clear-filters-btn:hover { background: var(--raised); color: var(--fg); }
     tbody tr { border-top: 1px solid var(--border); transition: background .12s; }
     tbody tr:hover { background: var(--raised); }
     td { padding: 10px 14px; color: var(--fg-2); vertical-align: middle; }
@@ -316,6 +329,15 @@ const StatusBadge = ({ status }) => {
   return html`<span class=${`badge ${status || 'unknown'}`}>${label}</span>`;
 };
 
+const ProjectBadge = ({ project, label }) => {
+  const text = label
+    || (project === 'glideproduction' ? 'GlideProduction - Prod'
+      : project === 'seoai-479305' ? 'seoai - Dev'
+      : (project || '—'));
+  const cls = project === 'glideproduction' ? 'accent' : 'info';
+  return html`<span class=${`badge ${cls}`} style="white-space:nowrap" title=${project || ''}>${text}</span>`;
+};
+
 // ─── Fetcher hook ─────────────────────────────────────────────────────────────
 
 function useApi(path, interval = 60000) {
@@ -352,7 +374,7 @@ function SearchBox({ value, onInput, placeholder, count }) {
 // ─── Logs panel ────────────────────────────────────────────────────────────────
 // Rendered as an extra table row under a clicked job/service. Logs are read live
 // from Cloud Logging by the backend, so developers don't need GCP console access.
-function LogsPanel({ kind, name, region, colSpan }) {
+function LogsPanel({ kind, name, region, project, colSpan }) {
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
@@ -364,20 +386,23 @@ function LogsPanel({ kind, name, region, colSpan }) {
   // can be picked instead of always seeing only the latest.
   useEffect(() => {
     if (kind !== 'job') return;
-    fetch(`/api/logs/job/${encodeURIComponent(name)}/executions?region=${encodeURIComponent(region)}`)
+    const projParam = project ? `&project=${encodeURIComponent(project)}` : '';
+    fetch(`/api/logs/job/${encodeURIComponent(name)}/executions?region=${encodeURIComponent(region)}${projParam}`)
       .then(r => r.ok ? r.json() : [])
       .then(setExecutions)
       .catch(() => setExecutions([]));
-  }, [kind, name, region]);
+  }, [kind, name, region, project]);
 
   const load = useCallback(() => {
     setData(null); setErr(null); setExpanded(new Set());
     const execParam = execution ? `&execution=${encodeURIComponent(execution)}` : '';
-    fetch(`/api/logs/${kind}/${encodeURIComponent(name)}?errors_only=${errorsOnly}${execParam}`)
+    const regParam = region ? `&region=${encodeURIComponent(region)}` : '';
+    const projParam = project ? `&project=${encodeURIComponent(project)}` : '';
+    fetch(`/api/logs/${kind}/${encodeURIComponent(name)}?errors_only=${errorsOnly}${execParam}${regParam}${projParam}`)
       .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.detail || r.status); return d; })
       .then(setData)
       .catch(e => setErr(String(e.message || e)));
-  }, [kind, name, errorsOnly, execution]);
+  }, [kind, name, region, project, errorsOnly, execution]);
   useEffect(load, [load]);
 
   const toggleLine = (i) => setExpanded(s => {
@@ -423,13 +448,15 @@ function LogsPanel({ kind, name, region, colSpan }) {
 // "Refresh" on the breakdown clears it.
 const endpointLogCache = {};
 
-function EndpointLogs({ name, path, colSpan }) {
-  const key = `${name}|${path}`;
+function EndpointLogs({ project, name, region, path, colSpan }) {
+  const key = `${project || ''}|${name}|${region || ''}|${path}`;
   const [data, setData] = useState(endpointLogCache[key] || null);
   const [err, setErr] = useState(null);
   useEffect(() => {
     if (endpointLogCache[key]) return;
-    fetch(`/api/services/${encodeURIComponent(name)}/endpoints/logs?path=${encodeURIComponent(path)}`)
+    const regParam = region ? `&region=${encodeURIComponent(region)}` : '';
+    const projParam = project ? `&project=${encodeURIComponent(project)}` : '';
+    fetch(`/api/services/${encodeURIComponent(name)}/endpoints/logs?path=${encodeURIComponent(path)}${regParam}${projParam}`)
       .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.detail || r.status); return d; })
       .then(d => { endpointLogCache[key] = d; setData(d); })
       .catch(e => setErr(String(e.message || e)));
@@ -465,18 +492,23 @@ function endpointDescription(e) {
 // hide one broken endpoint inside otherwise-healthy traffic; this is how
 // that's found. Read live from Cloud Logging (no app change needed — Cloud
 // Run logs every request's URL/status on its own).
-function EndpointBreakdownPanel({ name, colSpan }) {
+function EndpointBreakdownPanel({ project, name, region, colSpan }) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [openPath, setOpenPath] = useState(null);   // endpoint whose logs are expanded
+  const cachePrefix = `${project || ''}|${name}|${region || ''}|`;
   const load = useCallback(() => {
     setData(null); setErr(null);
-    Object.keys(endpointLogCache).forEach(k => k.startsWith(`${name}|`) && delete endpointLogCache[k]);
-    fetch(`/api/services/${encodeURIComponent(name)}/endpoints`)
+    Object.keys(endpointLogCache).forEach(k => k.startsWith(cachePrefix) && delete endpointLogCache[k]);
+    const params = new URLSearchParams();
+    if (region) params.set('region', region);
+    if (project) params.set('project', project);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    fetch(`/api/services/${encodeURIComponent(name)}/endpoints${qs}`)
       .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.detail || r.status); return d; })
       .then(setData)
       .catch(e => setErr(String(e.message || e)));
-  }, [name]);
+  }, [project, name, region]);
   useEffect(load, [load]);
 
   return html`<tr class="logs-row"><td colspan=${colSpan} onClick=${e => e.stopPropagation()}>
@@ -502,7 +534,7 @@ function EndpointBreakdownPanel({ name, colSpan }) {
                         : e.error_rate_pct > 0 ? 'color:var(--medium-fg)' : ''}>${e.error_rate_pct}%</td>
               <td style="font-size:12px">${endpointDescription(e)}</td>
             </tr>
-            ${openPath === e.path && html`<${EndpointLogs} name=${name} path=${e.path} colSpan=${5}/>`}
+            ${openPath === e.path && html`<${EndpointLogs} project=${project} name=${name} region=${region} path=${e.path} colSpan=${5}/>`}
           <//>`)}</tbody>
         </table></div>`}
   </td></tr>`;
@@ -512,48 +544,119 @@ function EndpointBreakdownPanel({ name, colSpan }) {
 
 function ServicesView() {
   const [rows] = useApi('/api/services');
-  const [q, setQ] = useState('');
   const [open, setOpen] = useState(null);   // service whose logs are expanded
+  const [f, setF] = useState({ name: '', project: '', region: '', req: '', err: '', inst: '', lat: '' });
+  const setCol = (k, v) => setF(prev => ({ ...prev, [k]: v }));
+  const hasFilters = Object.values(f).some(Boolean);
+  const clearFilters = () => setF({ name: '', project: '', region: '', req: '', err: '', inst: '', lat: '' });
   const { apply: applySort, Th } = useSort();
   if (!rows) return html`<div class="loading">Loading…</div>`;
   if (!rows.length) return html`<div class="empty">No Cloud Run services registered.</div>`;
-  const shown = applySort(rows.filter(r => rowMatches(r, q)), {
+
+  const projects = [...new Set(rows.map(r => r.project_label || r.gcp_project).filter(Boolean))].sort();
+  const regions = [...new Set(rows.map(r => r.region).filter(Boolean))].sort();
+
+  const filtered = rows.filter(r => {
+    const pLabel = r.project_label || r.gcp_project || '';
+    if (f.name && !r.service_name.toLowerCase().includes(f.name.toLowerCase())) return false;
+    if (f.project && pLabel !== f.project) return false;
+    if (f.region && r.region !== f.region) return false;
+    if (f.req === 'gt0' && !(r.request_count > 0)) return false;
+    if (f.req === 'zero' && (r.request_count || 0) !== 0) return false;
+    if (f.err === 'any' && !((r.error_rate_pct || 0) > 0 || r.error_log_count_24h > 0 || r.had_bad_endpoint_24h)) return false;
+    if (f.err === 'high' && !((r.error_rate_pct || 0) > 5)) return false;
+    if (f.err === 'clean' && ((r.error_rate_pct || 0) > 0 || r.error_log_count_24h > 0 || r.had_bad_endpoint_24h)) return false;
+    if (f.inst === 'active' && !((r.instance_count || 0) > 0)) return false;
+    if (f.inst === 'idle' && (r.instance_count || 0) !== 0) return false;
+    if (f.lat === 'gt1s' && !(r.p95_latency_ms > 1000)) return false;
+    if (f.lat === 'gt5s' && !(r.p95_latency_ms > 5000)) return false;
+    return true;
+  });
+
+  const shown = applySort(filtered, {
+    service_name: r => (r.service_name || '').toLowerCase(),
+    project: r => r.project_label || r.gcp_project,
+    region: r => r.region,
     request_count: r => r.request_count,
     error_rate_pct: r => r.error_rate_pct,
     instance_count: r => r.instance_count,
     p95_latency_ms: r => r.p95_latency_ms,
+    collected_at: r => r.collected_at ? new Date(r.collected_at).getTime() : null,
   });
+
   return html`
     <div class="view-head">
       <div class="section-title">Services — ${rows.length} request-driven, always-listening · click a row for endpoint breakdown & logs</div>
-      <${SearchBox} value=${q} onInput=${setQ} placeholder="Search services…" count=${shown.length}/>
+      <div class="filter-meta">
+        <span class="search-count">${shown.length} / ${rows.length}</span>
+        ${hasFilters && html`<button class="clear-filters-btn" onClick=${clearFilters}>✕ Clear filters</button>`}
+      </div>
     </div>
     <div class="table-scroll"><table>
-      <thead><tr>
-        <th>Service</th><${Th} label="Requests (24h)" k="request_count" title="Total requests over the last 24 hours"/>
-        <${Th} label="Err% (24h)" k="error_rate_pct" title="5xx error rate over the last 24 hours, not just right now"/>
-        <${Th} label="Instances" k="instance_count" title="Current instance count (right now, not a 24h figure)"/>
-        <${Th} label="P95 Latency (24h peak)" k="p95_latency_ms" title="Worst P95 latency seen in the last 24 hours"/><th>Checked</th>
-      </tr></thead>
+      <thead>
+        <tr>
+          <${Th} label="Service" k="service_name"/>
+          <${Th} label="Project" k="project"/>
+          <${Th} label="Region" k="region"/>
+          <${Th} label="Requests (24h)" k="request_count" title="Total requests over the last 24 hours"/>
+          <${Th} label="Err% (24h)" k="error_rate_pct" title="5xx error rate over the last 24 hours, not just right now"/>
+          <${Th} label="Instances" k="instance_count" title="Current instance count (right now, not a 24h figure)"/>
+          <${Th} label="P95 Latency (24h peak)" k="p95_latency_ms" title="Worst P95 latency seen in the last 24 hours"/>
+          <${Th} label="Checked" k="collected_at"/>
+        </tr>
+        <tr class="filter-row">
+          <th><input class=${`col-filter ${f.name ? 'active' : ''}`} placeholder="Filter service…" value=${f.name} onInput=${e => setCol('name', e.target.value)}/></th>
+          <th><select class=${`col-filter ${f.project ? 'active' : ''}`} value=${f.project} onChange=${e => setCol('project', e.target.value)}>
+            <option value="">All projects</option>
+            ${projects.map(p => html`<option value=${p}>${p}</option>`)}
+          </select></th>
+          <th><select class=${`col-filter ${f.region ? 'active' : ''}`} value=${f.region} onChange=${e => setCol('region', e.target.value)}>
+            <option value="">All regions</option>
+            ${regions.map(reg => html`<option value=${reg}>${reg}</option>`)}
+          </select></th>
+          <th><select class=${`col-filter ${f.req ? 'active' : ''}`} value=${f.req} onChange=${e => setCol('req', e.target.value)}>
+            <option value="">All</option>
+            <option value="gt0">&gt; 0 requests</option>
+            <option value="zero">0 requests</option>
+          </select></th>
+          <th><select class=${`col-filter ${f.err ? 'active' : ''}`} value=${f.err} onChange=${e => setCol('err', e.target.value)}>
+            <option value="">All</option>
+            <option value="any">Has errors / ⚠</option>
+            <option value="high">&gt; 5% errors</option>
+            <option value="clean">Clean (0%)</option>
+          </select></th>
+          <th><select class=${`col-filter ${f.inst ? 'active' : ''}`} value=${f.inst} onChange=${e => setCol('inst', e.target.value)}>
+            <option value="">All</option>
+            <option value="active">Active (&gt;0)</option>
+            <option value="idle">Idle (0)</option>
+          </select></th>
+          <th><select class=${`col-filter ${f.lat ? 'active' : ''}`} value=${f.lat} onChange=${e => setCol('lat', e.target.value)}>
+            <option value="">All</option>
+            <option value="gt1s">&gt; 1s</option>
+            <option value="gt5s">&gt; 5s</option>
+          </select></th>
+          <th></th>
+        </tr>
+      </thead>
       <tbody>
+        ${shown.length === 0 && html`<tr><td colspan="8" class="empty">No services match the current filters.</td></tr>`}
         ${shown.map(r => {
-          // Caught in the last 24h even if the current 1h snapshot looks clean: a
-          // service logging real internal errors while still returning 200 (silent
-          // failure), or one specific endpoint failing badly inside otherwise-healthy
-          // traffic. Name turns red so this doesn't require opening every row to find.
+          const rowKey = `${r.gcp_project}|${r.service_name}|${r.region}`;
           const hadRecentError = r.error_log_count_24h > 0 || r.had_bad_endpoint_24h;
-          return html`<${Fragment} key=${r.service_name}>
-          <tr class="clickable" onClick=${() => setOpen(open === r.service_name ? null : r.service_name)}>
+          return html`<${Fragment} key=${rowKey}>
+          <tr class="clickable" onClick=${() => setOpen(open === rowKey ? null : rowKey)}>
           <td class="mono" style=${hadRecentError ? 'color:var(--critical-fg);font-weight:600' : ''}
               title=${hadRecentError ? `${r.error_log_count_24h} internal error log(s) in the last 24h${r.had_bad_endpoint_24h ? ' · a specific endpoint is failing badly' : ''}` : ''}>
-            ${open === r.service_name ? '▾' : '▸'} ${r.service_name}${hadRecentError ? ' ⚠' : ''}</td>
+            ${open === rowKey ? '▾' : '▸'} ${r.service_name}${hadRecentError ? ' ⚠' : ''}</td>
+          <td><${ProjectBadge} project=${r.gcp_project} label=${r.project_label}/></td>
+          <td style="color:var(--muted);font-size:12px">${r.region}</td>
           <td>${fmt.num(r.request_count)}</td>
           <td style=${r.error_rate_pct > 5 ? 'color:var(--critical-fg);font-weight:600' : ''}>${fmt.pct(r.error_rate_pct)}</td>
           <td style=${r.instance_count === 0 ? 'color:var(--faint)' : ''}>${fmt.num(r.instance_count)}${r.instance_count === 0 ? ' (idle)' : ''}</td>
           <td>${fmt.ms(r.p95_latency_ms)}</td>
           <td style="color:var(--muted)">${fmt.ago(r.collected_at)}</td>
           </tr>
-          ${open === r.service_name && html`<${EndpointBreakdownPanel} name=${r.service_name} colSpan=${6}/>`}
+          ${open === rowKey && html`<${EndpointBreakdownPanel} project=${r.gcp_project} name=${r.service_name} region=${r.region} colSpan=${8}/>`}
         <//>`;})}
       </tbody>
     </table></div>`;
@@ -562,19 +665,20 @@ function ServicesView() {
 // Starts a job now (for re-running after a code fix, without GCP access). The backend
 // requires a run token; it is asked for once per browser session and kept in
 // sessionStorage only. Refuses if the job is already running.
-function RunJobButton({ name, region }) {
+function RunJobButton({ project, projectLabel, name, region }) {
   const [busy, setBusy] = useState(false);
   const run = async () => {
-    if (!confirm(`Run "${name}" now?
+    if (!confirm(`Run "${name}" in ${projectLabel || project} (${region}) now?
 
-This starts a real execution in production.`)) return;
+This starts a real execution.`)) return;
     let token = '';
     try { token = sessionStorage.getItem('ct_run_token') || ''; } catch (e) {}
     if (!token) token = prompt('Enter the run token:') || '';
     if (!token) return;
     setBusy(true);
     try {
-      const r = await fetch(`/api/jobs/${encodeURIComponent(name)}/run?region=${encodeURIComponent(region)}`,
+      const projParam = project ? `&project=${encodeURIComponent(project)}` : '';
+      const r = await fetch(`/api/jobs/${encodeURIComponent(name)}/run?region=${encodeURIComponent(region)}${projParam}`,
         { method: 'POST', headers: { 'X-Run-Token': token } });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
@@ -592,19 +696,54 @@ This starts a real execution in production.`)) return;
 
 function JobsView() {
   const [rows] = useApi('/api/jobs');
-  const [q, setQ] = useState('');
+  const [f, setF] = useState({ name: '', project: '', region: '', status: '', lastRun: '', dur: '' });
+  const setCol = (k, v) => setF(prev => ({ ...prev, [k]: v }));
+  const hasFilters = Object.values(f).some(Boolean);
+  const clearFilters = () => setF({ name: '', project: '', region: '', status: '', lastRun: '', dur: '' });
   const { apply: applySort, Th } = useSort();
   const [open, setOpen] = useState(null);   // job whose logs are expanded
   if (!rows) return html`<div class="loading">Loading…</div>`;
   if (!rows.length) return html`<div class="empty">No Cloud Run jobs registered.</div>`;
 
-  // Problem statuses rank first when sorted ascending: a stuck/cancelled/missed
-  // run is just as much a problem as an outright failure, just for a different
-  // reason — running is normal/neutral, succeeded is last.
   const PROBLEM_STATUSES = ['failed', 'missed', 'cancelled', 'stuck'];
-  const shown = applySort(rows.filter(r => rowMatches(r, q)), {
+  const projects = [...new Set(rows.map(r => r.project_label || r.gcp_project).filter(Boolean))].sort();
+  const regions = [...new Set(rows.map(r => r.region).filter(Boolean))].sort();
+  const nowMs = Date.now();
+
+  const filtered = rows.filter(r => {
+    const pLabel = r.project_label || r.gcp_project || '';
+    if (f.name && !r.service_name.toLowerCase().includes(f.name.toLowerCase())) return false;
+    if (f.project && pLabel !== f.project) return false;
+    if (f.region && r.region !== f.region) return false;
+    if (f.status) {
+      if (f.status === 'problem' && !PROBLEM_STATUSES.includes(r.job_status)) return false;
+      else if (f.status === 'none' && r.job_status) return false;
+      else if (f.status !== 'problem' && f.status !== 'none' && r.job_status !== f.status) return false;
+    }
+    if (f.lastRun) {
+      const ageH = r.job_last_execution_at ? (nowMs - new Date(r.job_last_execution_at).getTime()) / 3600000 : null;
+      if (f.lastRun === '2h' && (ageH == null || ageH > 2)) return false;
+      if (f.lastRun === '24h' && (ageH == null || ageH > 24)) return false;
+      if (f.lastRun === 'older' && (ageH == null || ageH <= 24)) return false;
+      if (f.lastRun === 'never' && ageH != null) return false;
+    }
+    if (f.dur) {
+      const ms = r.job_duration_ms;
+      if (f.dur === 'gt10s' && !(ms > 10000)) return false;
+      if (f.dur === 'gt60s' && !(ms > 60000)) return false;
+      if (f.dur === 'gt5m' && !(ms > 300000)) return false;
+    }
+    return true;
+  });
+
+  const shown = applySort(filtered, {
+    service_name: r => (r.service_name || '').toLowerCase(),
+    project: r => r.project_label || r.gcp_project,
     region: r => r.region,
     job_status: r => PROBLEM_STATUSES.includes(r.job_status) ? 0 : r.job_status === 'succeeded' ? 2 : 1,
+    job_last_execution_at: r => r.job_last_execution_at ? new Date(r.job_last_execution_at).getTime() : null,
+    job_duration_ms: r => r.job_duration_ms,
+    collected_at: r => r.collected_at ? new Date(r.collected_at).getTime() : null,
   });
   const failing = shown.filter(r => PROBLEM_STATUSES.includes(r.job_status)).length;
   const neverRun = shown.filter(r => !r.job_last_execution_at).length;
@@ -617,18 +756,69 @@ function JobsView() {
         ${neverRun > 0 && html`<span style="color:var(--medium-fg)"> · ${neverRun} no execution data</span>`}
         <span style="color:var(--faint);font-weight:400"> · click a row for logs</span>
       </div>
-      <${SearchBox} value=${q} onInput=${setQ} placeholder="Search jobs…" count=${shown.length}/>
+      <div class="filter-meta">
+        <span class="search-count">${shown.length} / ${rows.length}</span>
+        ${hasFilters && html`<button class="clear-filters-btn" onClick=${clearFilters}>✕ Clear filters</button>`}
+      </div>
     </div>
     <div class="table-scroll"><table>
-      <thead><tr>
-        <th>Job</th><${Th} label="Region" k="region"/>
-        <${Th} label="Last outcome" k="job_status" title="Click to sort: problems first → succeeded first"/>
-        <th>Last run</th><th>Duration</th><th>Checked</th><th></th>
-      </tr></thead>
+      <thead>
+        <tr>
+          <${Th} label="Job" k="service_name"/>
+          <${Th} label="Project" k="project"/>
+          <${Th} label="Region" k="region"/>
+          <${Th} label="Last outcome" k="job_status" title="Click to sort: problems first → succeeded first"/>
+          <${Th} label="Last run" k="job_last_execution_at"/>
+          <${Th} label="Duration" k="job_duration_ms"/>
+          <${Th} label="Checked" k="collected_at"/>
+          <th></th>
+        </tr>
+        <tr class="filter-row">
+          <th><input class=${`col-filter ${f.name ? 'active' : ''}`} placeholder="Filter job…" value=${f.name} onInput=${e => setCol('name', e.target.value)}/></th>
+          <th><select class=${`col-filter ${f.project ? 'active' : ''}`} value=${f.project} onChange=${e => setCol('project', e.target.value)}>
+            <option value="">All projects</option>
+            ${projects.map(p => html`<option value=${p}>${p}</option>`)}
+          </select></th>
+          <th><select class=${`col-filter ${f.region ? 'active' : ''}`} value=${f.region} onChange=${e => setCol('region', e.target.value)}>
+            <option value="">All regions</option>
+            ${regions.map(reg => html`<option value=${reg}>${reg}</option>`)}
+          </select></th>
+          <th><select class=${`col-filter ${f.status ? 'active' : ''}`} value=${f.status} onChange=${e => setCol('status', e.target.value)}>
+            <option value="">All outcomes</option>
+            <option value="problem">Needs attention</option>
+            <option value="succeeded">succeeded</option>
+            <option value="failed">failed</option>
+            <option value="missed">missed</option>
+            <option value="cancelled">cancelled</option>
+            <option value="stuck">stuck</option>
+            <option value="running">running</option>
+            <option value="none">no data</option>
+          </select></th>
+          <th><select class=${`col-filter ${f.lastRun ? 'active' : ''}`} value=${f.lastRun} onChange=${e => setCol('lastRun', e.target.value)}>
+            <option value="">Any time</option>
+            <option value="2h">Last 2h</option>
+            <option value="24h">Last 24h</option>
+            <option value="older">&gt; 24h ago</option>
+            <option value="never">Never seen</option>
+          </select></th>
+          <th><select class=${`col-filter ${f.dur ? 'active' : ''}`} value=${f.dur} onChange=${e => setCol('dur', e.target.value)}>
+            <option value="">Any</option>
+            <option value="gt10s">&gt; 10s</option>
+            <option value="gt60s">&gt; 1m</option>
+            <option value="gt5m">&gt; 5m</option>
+          </select></th>
+          <th></th>
+          <th></th>
+        </tr>
+      </thead>
       <tbody>
-        ${shown.map(r => html`<${Fragment} key=${r.service_name}>
-          <tr class="clickable" onClick=${() => setOpen(open === r.service_name ? null : r.service_name)}>
-          <td class="mono">${open === r.service_name ? '▾' : '▸'} ${r.service_name}</td>
+        ${shown.length === 0 && html`<tr><td colspan="8" class="empty">No jobs match the current filters.</td></tr>`}
+        ${shown.map(r => {
+          const rowKey = `${r.gcp_project}|${r.service_name}|${r.region}`;
+          return html`<${Fragment} key=${rowKey}>
+          <tr class="clickable" onClick=${() => setOpen(open === rowKey ? null : rowKey)}>
+          <td class="mono">${open === rowKey ? '▾' : '▸'} ${r.service_name}</td>
+          <td><${ProjectBadge} project=${r.gcp_project} label=${r.project_label}/></td>
           <td style="color:var(--muted);font-size:12px">${r.region}</td>
           <td>${(([cls, label]) => html`<span class="badge ${cls}">${label}</span>`)(jobBadge(r.job_status))}</td>
           <td style=${`color:${agoColor(r.job_last_execution_at)}`}>
@@ -636,10 +826,10 @@ function JobsView() {
           </td>
           <td>${fmt.ms(r.job_duration_ms)}${['running','stuck'].includes(r.job_status) ? ' so far' : ''}</td>
           <td style="color:var(--faint);font-size:12px">${fmt.ago(r.collected_at)}</td>
-          <td onClick=${e => e.stopPropagation()}><${RunJobButton} name=${r.service_name} region=${r.region}/></td>
+          <td onClick=${e => e.stopPropagation()}><${RunJobButton} project=${r.gcp_project} projectLabel=${r.project_label} name=${r.service_name} region=${r.region}/></td>
           </tr>
-          ${open === r.service_name && html`<${LogsPanel} kind="job" name=${r.service_name} region=${r.region} colSpan=${7}/>`}
-        <//>`)}
+          ${open === rowKey && html`<${LogsPanel} kind="job" project=${r.gcp_project} name=${r.service_name} region=${r.region} colSpan=${8}/>`}
+        <//>`;})}
       </tbody>
     </table></div>
     <div style="margin-top:14px;font-size:12px;color:var(--faint);line-height:1.6">
@@ -654,18 +844,44 @@ function JobsView() {
 
 function SchedulerJobsView() {
   const [rows] = useApi('/api/scheduler-jobs');
-  const [q, setQ] = useState('');
+  const [f, setF] = useState({ name: '', project: '', region: '', schedule: '', target: '', state: '', outcome: '' });
+  const setCol = (k, v) => setF(prev => ({ ...prev, [k]: v }));
+  const hasFilters = Object.values(f).some(Boolean);
+  const clearFilters = () => setF({ name: '', project: '', region: '', schedule: '', target: '', state: '', outcome: '' });
   const { apply: applySort, Th } = useSort();
   if (!rows) return null;
   if (!rows.length) return null;
-  const filtered = rows.filter(r => rowMatches(r, q));
-  // Problems first when sorted ascending: paused/disabled before enabled, failing
-  // before never-run before ok.
+
+  const projects = [...new Set(rows.map(r => r.project_label || r.gcp_project).filter(Boolean))].sort();
+  const regions = [...new Set(rows.map(r => r.region).filter(Boolean))].sort();
+  const states = [...new Set(rows.map(r => r.state).filter(Boolean))].sort();
+
+  const filtered = rows.filter(r => {
+    const pLabel = r.project_label || r.gcp_project || '';
+    if (f.name && !r.scheduler_name.toLowerCase().includes(f.name.toLowerCase())) return false;
+    if (f.project && pLabel !== f.project) return false;
+    if (f.region && r.region !== f.region) return false;
+    if (f.schedule && !(r.schedule || '').toLowerCase().includes(f.schedule.toLowerCase())) return false;
+    if (f.target && !(`${r.target_type || ''} ${r.target_name || ''} ${r.target_uri || ''}`).toLowerCase().includes(f.target.toLowerCase())) return false;
+    if (f.state && (r.state || '') !== f.state) return false;
+    if (f.outcome) {
+      if (f.outcome === 'ok' && r.last_attempt_status !== 'ok') return false;
+      if (f.outcome === 'never run' && r.last_attempt_status !== 'never run') return false;
+      if (f.outcome === 'failing' && (!r.last_attempt_status || ['ok', 'never run'].includes(r.last_attempt_status))) return false;
+    }
+    return true;
+  });
+
   const shown = applySort(filtered, {
+    scheduler_name: r => (r.scheduler_name || '').toLowerCase(),
+    project: r => r.project_label || r.gcp_project,
     region: r => r.region,
+    schedule: r => r.schedule || '',
+    target: r => (r.target_name || r.target_uri || '').toLowerCase(),
     state: r => (!r.state || r.state === 'ENABLED') ? 1 : 0,
     last_attempt_at: r => r.last_attempt_at ? new Date(r.last_attempt_at).getTime() : null,
     last_attempt_status: r => r.last_attempt_status === 'ok' ? 2 : r.last_attempt_status === 'never run' ? 1 : 0,
+    checked_at: r => r.checked_at ? new Date(r.checked_at).getTime() : null,
   });
   const failing = filtered.filter(r => r.last_attempt_status && !['ok', 'never run'].includes(r.last_attempt_status)).length;
   const paused = shown.filter(r => r.state && r.state !== 'ENABLED').length;
@@ -682,19 +898,55 @@ function SchedulerJobsView() {
         ${failing > 0 && html`<span style="color:var(--critical-fg)"> · ${failing} failing</span>`}
         ${paused > 0 && html`<span style="color:var(--medium-fg)"> · ${paused} paused</span>`}
       </div>
-      <${SearchBox} value=${q} onInput=${setQ} placeholder="Search schedulers…" count=${shown.length}/>
+      <div class="filter-meta">
+        <span class="search-count">${shown.length} / ${rows.length}</span>
+        ${hasFilters && html`<button class="clear-filters-btn" onClick=${clearFilters}>✕ Clear filters</button>`}
+      </div>
     </div>
     <div class="table-scroll"><table>
-      <thead><tr>
-        <th>Scheduler</th><${Th} label="Region" k="region"/><th>Schedule</th><th>Target</th>
-        <${Th} label="State" k="state" title="Click to sort: paused/disabled first → enabled first"/>
-        <${Th} label="Last attempt" k="last_attempt_at"/>
-        <${Th} label="Outcome" k="last_attempt_status" title="Click to sort: failing first → ok first"/>
-        <th>Checked</th>
-      </tr></thead>
+      <thead>
+        <tr>
+          <${Th} label="Scheduler" k="scheduler_name"/>
+          <${Th} label="Project" k="project"/>
+          <${Th} label="Region" k="region"/>
+          <${Th} label="Schedule" k="schedule"/>
+          <${Th} label="Target" k="target"/>
+          <${Th} label="State" k="state" title="Click to sort: paused/disabled first → enabled first"/>
+          <${Th} label="Last attempt" k="last_attempt_at"/>
+          <${Th} label="Outcome" k="last_attempt_status" title="Click to sort: failing first → ok first"/>
+          <${Th} label="Checked" k="checked_at"/>
+        </tr>
+        <tr class="filter-row">
+          <th><input class=${`col-filter ${f.name ? 'active' : ''}`} placeholder="Filter scheduler…" value=${f.name} onInput=${e => setCol('name', e.target.value)}/></th>
+          <th><select class=${`col-filter ${f.project ? 'active' : ''}`} value=${f.project} onChange=${e => setCol('project', e.target.value)}>
+            <option value="">All projects</option>
+            ${projects.map(p => html`<option value=${p}>${p}</option>`)}
+          </select></th>
+          <th><select class=${`col-filter ${f.region ? 'active' : ''}`} value=${f.region} onChange=${e => setCol('region', e.target.value)}>
+            <option value="">All regions</option>
+            ${regions.map(reg => html`<option value=${reg}>${reg}</option>`)}
+          </select></th>
+          <th><input class=${`col-filter ${f.schedule ? 'active' : ''}`} placeholder="Filter cron…" value=${f.schedule} onInput=${e => setCol('schedule', e.target.value)}/></th>
+          <th><input class=${`col-filter ${f.target ? 'active' : ''}`} placeholder="Filter target…" value=${f.target} onInput=${e => setCol('target', e.target.value)}/></th>
+          <th><select class=${`col-filter ${f.state ? 'active' : ''}`} value=${f.state} onChange=${e => setCol('state', e.target.value)}>
+            <option value="">All states</option>
+            ${states.map(s => html`<option value=${s}>${s.toLowerCase()}</option>`)}
+          </select></th>
+          <th></th>
+          <th><select class=${`col-filter ${f.outcome ? 'active' : ''}`} value=${f.outcome} onChange=${e => setCol('outcome', e.target.value)}>
+            <option value="">All</option>
+            <option value="failing">failing</option>
+            <option value="ok">operational</option>
+            <option value="never run">never run</option>
+          </select></th>
+          <th></th>
+        </tr>
+      </thead>
       <tbody>
-        ${shown.map(r => html`<tr key=${r.scheduler_name}>
+        ${shown.length === 0 && html`<tr><td colspan="9" class="empty">No schedulers match the current filters.</td></tr>`}
+        ${shown.map(r => html`<tr key=${`${r.gcp_project}|${r.scheduler_name}|${r.region}`}>
           <td class="mono">${r.scheduler_name}</td>
+          <td><${ProjectBadge} project=${r.gcp_project} label=${r.project_label}/></td>
           <td style="color:var(--muted);font-size:12px">${r.region}</td>
           <td class="mono" style="font-size:12px;color:var(--muted)">${r.schedule || '—'}</td>
           <td class="clamp wide" style="font-size:12px" title=${r.target_uri || ''}>${target(r)}</td>
