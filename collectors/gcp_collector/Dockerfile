@@ -12,5 +12,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 
 ENV GCP_PROJECT=seoai-479305
+ENV GCP_PROJECTS=glideproduction,seoai-479305
 
 CMD ["python", "main.py"]

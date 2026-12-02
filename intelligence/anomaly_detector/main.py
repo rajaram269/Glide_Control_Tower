@@ -56,33 +56,34 @@ def check_error_rate_spike(pg_cur):
     pg_cur.execute("""
         WITH
         recent AS (
-            SELECT service_name, AVG(error_rate_pct) AS recent_avg
+            SELECT gcp_project, service_name, region, AVG(error_rate_pct) AS recent_avg
             FROM control_tower.service_health
             WHERE collected_at >= NOW() - INTERVAL '2 hours'
               AND platform = 'cloud_run_service'
-            GROUP BY service_name
+            GROUP BY gcp_project, service_name, region
         ),
         baseline AS (
-            SELECT service_name, AVG(error_rate_pct) AS baseline_avg
+            SELECT gcp_project, service_name, region, AVG(error_rate_pct) AS baseline_avg
             FROM control_tower.service_health
             WHERE collected_at >= NOW() - INTERVAL '7 days'
               AND collected_at < NOW() - INTERVAL '2 hours'
               AND platform = 'cloud_run_service'
-            GROUP BY service_name
+            GROUP BY gcp_project, service_name, region
         )
-        SELECT r.service_name, r.recent_avg, b.baseline_avg
-        FROM recent r JOIN baseline b USING (service_name)
+        SELECT r.gcp_project, r.service_name, r.region, r.recent_avg, b.baseline_avg
+        FROM recent r JOIN baseline b USING (gcp_project, service_name, region)
         WHERE r.recent_avg > 5
           AND r.recent_avg > b.baseline_avg * 2
     """)
     alerts = []
-    for service, recent, baseline in pg_cur.fetchall():
+    for project, service, region, recent, baseline in pg_cur.fetchall():
+        label = f"{service} ({project}/{region})" if project else service
         alerts.append({
             "alert_type": "error_rate_spike",
             "severity": "critical",
-            "service_name": service,
-            "message": f"{service}: error rate {recent:.1f}% (baseline {baseline:.1f}%)",
-            "context_json": {"recent_avg": recent, "baseline_avg": baseline},
+            "service_name": label,
+            "message": f"{label}: error rate {recent:.1f}% (baseline {baseline:.1f}%)",
+            "context_json": {"gcp_project": project, "region": region, "recent_avg": recent, "baseline_avg": baseline},
         })
     return alerts
 
@@ -92,40 +93,41 @@ def check_job_duration_drift(pg_cur):
     pg_cur.execute("""
         WITH
         recent AS (
-            SELECT service_name,
+            SELECT gcp_project, service_name, region,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY job_duration_ms) AS p95_recent
             FROM control_tower.service_health
             WHERE collected_at >= NOW() - INTERVAL '4 hours'
               AND platform = 'cloud_run_job'
               AND job_duration_ms IS NOT NULL
-            GROUP BY service_name
+            GROUP BY gcp_project, service_name, region
         ),
         baseline AS (
-            SELECT service_name,
+            SELECT gcp_project, service_name, region,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY job_duration_ms) AS p95_baseline
             FROM control_tower.service_health
             WHERE collected_at >= NOW() - INTERVAL '14 days'
               AND collected_at < NOW() - INTERVAL '4 hours'
               AND platform = 'cloud_run_job'
               AND job_duration_ms IS NOT NULL
-            GROUP BY service_name
+            GROUP BY gcp_project, service_name, region
         )
-        SELECT r.service_name, r.p95_recent, b.p95_baseline
-        FROM recent r JOIN baseline b USING (service_name)
+        SELECT r.gcp_project, r.service_name, r.region, r.p95_recent, b.p95_baseline
+        FROM recent r JOIN baseline b USING (gcp_project, service_name, region)
         WHERE r.p95_recent > 60000
           AND r.p95_recent > b.p95_baseline * 1.5
     """)
     alerts = []
-    for service, recent_ms, baseline_ms in pg_cur.fetchall():
+    for project, service, region, recent_ms, baseline_ms in pg_cur.fetchall():
+        label = f"{service} ({project}/{region})" if project else service
         alerts.append({
             "alert_type": "job_duration_drift",
             "severity": "warn",
-            "service_name": service,
+            "service_name": label,
             "message": (
-                f"{service}: p95 duration {recent_ms/1000:.0f}s "
+                f"{label}: p95 duration {recent_ms/1000:.0f}s "
                 f"(baseline {baseline_ms/1000:.0f}s)"
             ),
-            "context_json": {"p95_recent_ms": recent_ms, "p95_baseline_ms": baseline_ms},
+            "context_json": {"gcp_project": project, "region": region, "p95_recent_ms": recent_ms, "p95_baseline_ms": baseline_ms},
         })
     return alerts
 
@@ -256,26 +258,34 @@ def check_job_problems(pg_cur):
     Restricted to active registered jobs — a deleted job shouldn't alert."""
     pg_cur.execute("""
         WITH latest AS (
-            SELECT DISTINCT ON (h.service_name)
-                   h.service_name, h.job_status, h.job_last_execution_at, h.job_duration_ms
+            SELECT DISTINCT ON (h.gcp_project, h.service_name, h.region)
+                   h.gcp_project, h.service_name, h.region,
+                   h.job_status, h.job_last_execution_at, h.job_duration_ms
             FROM control_tower.service_health h
             JOIN control_tower.registered_services r
-                ON r.service_name = h.service_name AND r.active = true
+                ON r.gcp_project = h.gcp_project
+               AND r.service_name = h.service_name
+               AND r.platform = h.platform
+               AND r.region = h.region
+               AND r.active = true
             WHERE h.platform = 'cloud_run_job'
-            ORDER BY h.service_name, h.collected_at DESC
+            ORDER BY h.gcp_project, h.service_name, h.region, h.collected_at DESC
         )
-        SELECT service_name, job_status, job_last_execution_at, job_duration_ms
+        SELECT gcp_project, service_name, region, job_status, job_last_execution_at, job_duration_ms
         FROM latest
         WHERE job_status IN ('failed', 'missed', 'cancelled', 'stuck')
     """)
     alerts = []
-    for service, status, last_exec, duration_ms in pg_cur.fetchall():
+    for project, service, region, status, last_exec, duration_ms in pg_cur.fetchall():
+        label = f"{service} ({project}/{region})" if project else service
         alerts.append({
             "alert_type": f"job_{status}",
             "severity": _JOB_PROBLEM_SEVERITY[status],
-            "service_name": service,
-            "message": f"{service} {_JOB_PROBLEM_TEXT[status]}",
+            "service_name": label,
+            "message": f"{label} {_JOB_PROBLEM_TEXT[status]}",
             "context_json": {
+                "gcp_project": project,
+                "region": region,
                 "job_status": status,
                 "job_last_execution_at": last_exec.isoformat() if last_exec else None,
                 "job_duration_ms": duration_ms,
@@ -287,62 +297,71 @@ def check_job_problems(pg_cur):
 def check_silent_failures(pg_cur):
     """Check 7: a service is logging its own internal errors (no 5xx attached
     to them) while its HTTP error rate looks fine — the work is failing but
-    hidden from a plain 5xx-based check. See gcp_collector's
-    _service_log_signals for how error_log_count is computed. Near-zero
-    services log at this level today, so this rarely fires yet — but it
-    activates automatically for any service the moment it starts."""
+    hidden from a plain 5xx-based check."""
     pg_cur.execute("""
-        SELECT DISTINCT ON (service_name) service_name, error_log_count, error_rate_pct
-        FROM control_tower.service_health
-        WHERE platform = 'cloud_run_service'
-        ORDER BY service_name, collected_at DESC
+        SELECT DISTINCT ON (h.gcp_project, h.service_name, h.region)
+               h.gcp_project, h.service_name, h.region, h.error_log_count, h.error_rate_pct
+        FROM control_tower.service_health h
+        JOIN control_tower.registered_services r
+            ON r.gcp_project = h.gcp_project
+           AND r.service_name = h.service_name
+           AND r.platform = h.platform
+           AND r.region = h.region
+           AND r.active = true
+        WHERE h.platform = 'cloud_run_service'
+        ORDER BY h.gcp_project, h.service_name, h.region, h.collected_at DESC
     """)
     alerts = []
-    for service, error_logs, error_rate in pg_cur.fetchall():
+    for project, service, region, error_logs, error_rate in pg_cur.fetchall():
         if error_logs and error_logs >= 3 and (error_rate or 0) < 5:
+            label = f"{service} ({project}/{region})" if project else service
             alerts.append({
                 "alert_type": "silent_failure",
                 "severity": "warn",
-                "service_name": service,
+                "service_name": label,
                 "message": (
-                    f"{service}: {error_logs} internal error log(s) in the last check, "
+                    f"{label}: {error_logs} internal error log(s) in the last check, "
                     f"but HTTP error rate is only {error_rate or 0:.1f}%"
                 ),
-                "context_json": {"error_log_count": error_logs, "error_rate_pct": error_rate},
+                "context_json": {"gcp_project": project, "region": region, "error_log_count": error_logs, "error_rate_pct": error_rate},
             })
     return alerts
 
 
 def check_endpoint_failures(pg_cur):
-    """Check 8: at least one specific URL on a service is failing badly
-    (>=3 requests, >=50% erroring — see gcp_collector's
-    _BAD_ENDPOINT_MIN_REQUESTS/_ERROR_FRACTION) even though the service's
-    OVERALL error rate can look fine — one broken endpoint hiding inside
-    otherwise-healthy traffic."""
+    """Check 8: at least one specific URL on a service is failing badly."""
     pg_cur.execute("""
-        SELECT DISTINCT ON (service_name) service_name, bad_endpoints
-        FROM control_tower.service_health
-        WHERE platform = 'cloud_run_service'
-          AND bad_endpoints IS NOT NULL
-          AND jsonb_array_length(bad_endpoints) > 0
-        ORDER BY service_name, collected_at DESC
+        SELECT DISTINCT ON (h.gcp_project, h.service_name, h.region)
+               h.gcp_project, h.service_name, h.region, h.bad_endpoints
+        FROM control_tower.service_health h
+        JOIN control_tower.registered_services r
+            ON r.gcp_project = h.gcp_project
+           AND r.service_name = h.service_name
+           AND r.platform = h.platform
+           AND r.region = h.region
+           AND r.active = true
+        WHERE h.platform = 'cloud_run_service'
+          AND h.bad_endpoints IS NOT NULL
+          AND jsonb_array_length(h.bad_endpoints) > 0
+        ORDER BY h.gcp_project, h.service_name, h.region, h.collected_at DESC
     """)
     alerts = []
-    for service, bad in pg_cur.fetchall():
+    for project, service, region, bad in pg_cur.fetchall():
         bad = json.loads(bad) if isinstance(bad, str) else (bad or [])
         if not bad:
             continue
         worst = bad[0]
         extra = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
+        label = f"{service} ({project}/{region})" if project else service
         alerts.append({
             "alert_type": "endpoint_failure",
             "severity": "warn",
-            "service_name": service,
+            "service_name": label,
             "message": (
-                f"{service}: {worst['path']} failing {worst['error_rate_pct']:.0f}% "
+                f"{label}: {worst['path']} failing {worst['error_rate_pct']:.0f}% "
                 f"({worst['errors']}/{worst['requests']} requests){extra}"
             ),
-            "context_json": {"bad_endpoints": bad},
+            "context_json": {"gcp_project": project, "region": region, "bad_endpoints": bad},
         })
     return alerts
 

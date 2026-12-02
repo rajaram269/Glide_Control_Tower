@@ -35,6 +35,31 @@ def get_db():
         conn.close()
 
 
+# ─── GCP project mapping ──────────────────────────────────────────────────────
+
+LOG_PROJECT = os.environ.get("GCP_PROJECT", "seoai-479305")
+MONITORED_PROJECTS = [
+    p.strip()
+    for p in os.environ.get("GCP_PROJECTS", "glideproduction,seoai-479305").split(",")
+    if p.strip()
+]
+PROJECT_LABELS = {
+    "glideproduction": "GlideProduction - Prod",
+    "seoai-479305": "seoai - Dev",
+}
+
+
+def _project_label(project: str) -> str:
+    return PROJECT_LABELS.get(project, project or "")
+
+
+def _resolve_project(project: str | None) -> str:
+    p = (project or LOG_PROJECT).strip()
+    if p not in MONITORED_PROJECTS and not _RUN_NAME.match(p):
+        raise HTTPException(400, "invalid project")
+    return p
+
+
 # ─── API routes ───────────────────────────────────────────────────────────────
 
 @app.get("/api/summary")
@@ -42,22 +67,32 @@ def summary():
     with get_db() as cur:
         cur.execute("""
             SELECT
-                (SELECT COUNT(DISTINCT service_name) FROM control_tower.registered_services
-                 WHERE active = true AND platform = 'cloud_run_service') AS active_services,
-                (SELECT COUNT(DISTINCT service_name) FROM control_tower.registered_services
-                 WHERE active = true AND platform = 'cloud_run_job') AS active_jobs,
+                (SELECT COUNT(*) FROM control_tower.registered_services
+                 WHERE active = true AND platform = 'cloud_run_service'
+                   AND gcp_project = ANY(%s)) AS active_services,
+                (SELECT COUNT(*) FROM control_tower.registered_services
+                 WHERE active = true AND platform = 'cloud_run_job'
+                   AND gcp_project = ANY(%s)) AS active_jobs,
                 (SELECT COUNT(*) FROM (
-                    SELECT DISTINCT ON (service_name) service_name, job_status
-                    FROM control_tower.service_health
-                    WHERE platform = 'cloud_run_job'
-                    ORDER BY service_name, collected_at DESC
+                    SELECT DISTINCT ON (h.gcp_project, h.service_name, h.region)
+                           h.gcp_project, h.service_name, h.region, h.job_status
+                    FROM control_tower.service_health h
+                    JOIN control_tower.registered_services r
+                      ON r.gcp_project = h.gcp_project
+                     AND r.service_name = h.service_name
+                     AND r.platform = h.platform
+                     AND r.region = h.region
+                     AND r.active = true
+                    WHERE h.platform = 'cloud_run_job'
+                      AND h.gcp_project = ANY(%s)
+                    ORDER BY h.gcp_project, h.service_name, h.region, h.collected_at DESC
                  ) j WHERE job_status IN ('failed', 'missed', 'cancelled', 'stuck')) AS jobs_failing,
                 (SELECT COUNT(*) FROM control_tower.alerts WHERE acknowledged_at IS NULL) AS open_alerts,
                 (SELECT COUNT(*) FROM control_tower.alerts WHERE acknowledged_at IS NULL AND severity = 'critical') AS critical_alerts,
                 (SELECT COALESCE(SUM(cost_usd), 0) FROM control_tower.cost_metrics
                  WHERE period_start >= CURRENT_DATE - INTERVAL '7 days') AS weekly_spend_usd,
                 (SELECT MAX(collected_at) FROM control_tower.service_health) AS last_collection
-        """)
+        """, (MONITORED_PROJECTS, MONITORED_PROJECTS, MONITORED_PROJECTS))
         row = cur.fetchone()
         return dict(row)
 
@@ -69,49 +104,44 @@ def services():
     that errored heavily 3 hours ago but looks clean right now should still show it."""
     with get_db() as cur:
         cur.execute("""
-            WITH latest AS (
-                -- instance_count/collected_at are point-in-time gauges (how many
-                -- instances RIGHT NOW) — summing those across a day is meaningless,
-                -- so this part still takes the latest snapshot.
-                SELECT DISTINCT ON (service_name)
-                    service_name, platform, region,
+            WITH active_svcs AS (
+                SELECT gcp_project, service_name, platform, region
+                FROM control_tower.registered_services
+                WHERE active = true AND platform = 'cloud_run_service'
+                  AND gcp_project = ANY(%s)
+            ),
+            latest AS (
+                SELECT DISTINCT ON (gcp_project, service_name, region)
+                    gcp_project, service_name, platform, region,
                     instance_count, collected_at
                 FROM control_tower.service_health
                 WHERE platform = 'cloud_run_service'
-                  AND service_name IN (
-                      SELECT service_name FROM control_tower.registered_services WHERE active = true)
-                ORDER BY service_name, collected_at DESC
+                  AND gcp_project = ANY(%s)
+                ORDER BY gcp_project, service_name, region, collected_at DESC
             ),
             day AS (
-                -- request_count/error_count are per-hour deltas, so SUM gives a true
-                -- 24h total; error_rate_pct is recomputed from those sums (not
-                -- averaged — averaging per-hour percentages skews toward quiet hours).
-                -- p95 latency takes the worst hour in the day, not just whatever the
-                -- latest snapshot happened to catch.
-                SELECT service_name,
+                SELECT gcp_project, service_name, region,
                        SUM(COALESCE(request_count, 0))               AS request_count_24h,
                        SUM(COALESCE(error_count, 0))                 AS error_count_24h,
                        MAX(p95_latency_ms)                            AS p95_latency_ms_24h
                 FROM control_tower.service_health
                 WHERE platform = 'cloud_run_service'
+                  AND gcp_project = ANY(%s)
                   AND collected_at >= now() - interval '24 hours'
-                GROUP BY service_name
+                GROUP BY gcp_project, service_name, region
             ),
-            -- 24h rollup of the "deeper than 5xx rate" signals (migration 020) — the
-            -- latest single row can show 0 errors even though this service logged a
-            -- real internal error a few hours ago; this is what drives the red-name
-            -- highlight so you don't have to open every service to find out.
             err24 AS (
-                SELECT service_name,
+                SELECT gcp_project, service_name, region,
                        SUM(COALESCE(error_log_count, 0)) AS error_log_count_24h,
                        bool_or(bad_endpoints IS NOT NULL
                                AND jsonb_array_length(bad_endpoints) > 0) AS had_bad_endpoint_24h
                 FROM control_tower.service_health
                 WHERE platform = 'cloud_run_service'
+                  AND gcp_project = ANY(%s)
                   AND collected_at >= now() - interval '24 hours'
-                GROUP BY service_name
+                GROUP BY gcp_project, service_name, region
             )
-            SELECT latest.service_name, latest.platform, latest.region,
+            SELECT a.gcp_project, a.service_name, a.platform, a.region,
                    latest.instance_count, latest.collected_at,
                    COALESCE(day.request_count_24h, 0) AS request_count,
                    COALESCE(day.error_count_24h, 0) AS error_count,
@@ -121,32 +151,50 @@ def services():
                    day.p95_latency_ms_24h AS p95_latency_ms,
                    COALESCE(err24.error_log_count_24h, 0) AS error_log_count_24h,
                    COALESCE(err24.had_bad_endpoint_24h, false) AS had_bad_endpoint_24h
-            FROM latest
-            LEFT JOIN day   USING (service_name)
-            LEFT JOIN err24 USING (service_name)
-            ORDER BY service_name
-        """)
-        return cur.fetchall()
+            FROM active_svcs a
+            LEFT JOIN latest USING (gcp_project, service_name, region)
+            LEFT JOIN day    USING (gcp_project, service_name, region)
+            LEFT JOIN err24  USING (gcp_project, service_name, region)
+            ORDER BY a.gcp_project, a.service_name, a.region
+        """, (MONITORED_PROJECTS, MONITORED_PROJECTS, MONITORED_PROJECTS, MONITORED_PROJECTS))
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            r["project_label"] = _project_label(r["gcp_project"])
+        return rows
 
 
 @app.get("/api/jobs")
 def jobs():
     """Cloud Run jobs — batch/cron work, no traffic metrics.
-    job_last_execution_at is when the job itself last finished running;
-    collected_at is only when Control Tower last scraped it (can be much more
-    recent than the job's actual last run for infrequent schedules)."""
+    Keyed by (gcp_project, service_name, region) so same-named jobs across projects
+    or regions each appear on their own row, and deleted/moved jobs disappear immediately."""
     with get_db() as cur:
         cur.execute("""
-            SELECT DISTINCT ON (service_name)
-                service_name, region, job_status, job_duration_ms,
-                job_last_execution_at, collected_at
-            FROM control_tower.service_health
-            WHERE platform = 'cloud_run_job'
-              AND service_name IN (
-                  SELECT service_name FROM control_tower.registered_services WHERE active = true)
-            ORDER BY service_name, collected_at DESC
-        """)
-        return cur.fetchall()
+            WITH latest AS (
+                SELECT DISTINCT ON (gcp_project, service_name, region)
+                    gcp_project, service_name, region,
+                    job_status, job_duration_ms, job_last_execution_at, collected_at
+                FROM control_tower.service_health
+                WHERE platform = 'cloud_run_job'
+                  AND gcp_project = ANY(%s)
+                ORDER BY gcp_project, service_name, region, collected_at DESC
+            )
+            SELECT r.gcp_project, r.service_name, r.region,
+                   l.job_status, l.job_duration_ms, l.job_last_execution_at, l.collected_at
+            FROM control_tower.registered_services r
+            LEFT JOIN latest l
+              ON l.gcp_project = r.gcp_project
+             AND l.service_name = r.service_name
+             AND l.region = r.region
+            WHERE r.active = true
+              AND r.platform = 'cloud_run_job'
+              AND r.gcp_project = ANY(%s)
+            ORDER BY r.gcp_project, r.service_name, r.region
+        """, (MONITORED_PROJECTS, MONITORED_PROJECTS))
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            r["project_label"] = _project_label(r["gcp_project"])
+        return rows
 
 
 # ─── Run a job from the dashboard ─────────────────────────────────────────────
@@ -166,32 +214,35 @@ audit_log = logging.getLogger("ct.run_job")
 
 
 @app.post("/api/jobs/{name}/run")
-def run_job(name: str, region: str, request: Request, x_run_token: str = Header(default="")):
+def run_job(name: str, region: str, request: Request, project: str = None, x_run_token: str = Header(default="")):
     who = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
+    gcp_project = _resolve_project(project)
     if not _RUN_NAME.match(name) or not _RUN_NAME.match(region):
         raise HTTPException(400, "invalid job name or region")
     if not RUN_JOB_TOKEN:
         raise HTTPException(403, "Running jobs from the dashboard is disabled (RUN_JOB_TOKEN is not configured).")
     if not hmac.compare_digest(x_run_token.encode(), RUN_JOB_TOKEN.encode()):
-        audit_log.warning("RUN DENIED (bad token) job=%s region=%s from=%s", name, region, who)
+        audit_log.warning("RUN DENIED (bad token) project=%s job=%s region=%s from=%s", gcp_project, name, region, who)
         raise HTTPException(403, "Wrong run token.")
     with get_db() as cur:
         cur.execute("""SELECT 1 FROM control_tower.registered_services
                        WHERE active = true AND platform = 'cloud_run_job'
-                         AND service_name = %s AND region = %s""", (name, region))
+                         AND gcp_project = %s AND service_name = %s AND region = %s""",
+                    (gcp_project, name, region))
         if not cur.fetchone():
             raise HTTPException(404, "Not a registered, active Cloud Run job.")
     now = time.time()
-    if now - _last_run_at.get(name, 0) < RUN_COOLDOWN_SECONDS:
+    ckey = (gcp_project, name, region)
+    if now - _last_run_at.get(ckey, 0) < RUN_COOLDOWN_SECONDS:
         raise HTTPException(429, f"{name} was just started — wait {RUN_COOLDOWN_SECONDS}s before running it again.")
     from google.cloud import run_v2
     from google.api_core import exceptions as gexc
     try:
-        parent = f"projects/{LOG_PROJECT}/locations/{region}/jobs/{name}"
+        parent = f"projects/{gcp_project}/locations/{region}/jobs/{name}"
         latest = next(iter(run_v2.ExecutionsClient().list_executions(parent=parent)), None)
         if latest is not None and not latest.completion_time:
             raise HTTPException(409, f"{name} is already running ({latest.name.split('/')[-1]}).")
-        _last_run_at[name] = now
+        _last_run_at[ckey] = now
         op = run_v2.JobsClient().run_job(request=run_v2.RunJobRequest(name=parent))
         try:
             execution = op.metadata.name.split("/")[-1]
@@ -200,29 +251,32 @@ def run_job(name: str, region: str, request: Request, x_run_token: str = Header(
     except HTTPException:
         raise
     except gexc.PermissionDenied:
-        raise HTTPException(503, "The dashboard's service account lacks permission to run jobs (needs roles/run.developer).")
+        raise HTTPException(503, f"The dashboard's service account lacks permission to run jobs in {gcp_project} (needs roles/run.developer).")
     except Exception as e:
         first_line = str(e).splitlines()[0] if str(e) else ""
         raise HTTPException(503, f"Could not start job: {type(e).__name__}: {first_line}")
-    audit_log.warning("RUN STARTED job=%s region=%s execution=%s from=%s", name, region, execution, who)
-    return {"ok": True, "job": name, "execution": execution}
+    audit_log.warning("RUN STARTED project=%s job=%s region=%s execution=%s from=%s", gcp_project, name, region, execution, who)
+    return {"ok": True, "project": gcp_project, "job": name, "region": region, "execution": execution}
 
 
 @app.get("/api/scheduler-jobs")
 def scheduler_jobs():
-    """Every Cloud Scheduler job in the project (all regions, all target types),
-    auto-discovered by the GCP collector. target_type/target_name say what each
-    one triggers (a Cloud Run Job, an HTTP endpoint, Pub/Sub, App Engine)."""
+    """Every Cloud Scheduler job across monitored projects (all regions, all target types),
+    auto-discovered by the GCP collector."""
     with get_db() as cur:
         cur.execute("""
-            SELECT scheduler_name, schedule, target_uri, region,
+            SELECT gcp_project, scheduler_name, schedule, target_uri, region,
                    target_type, target_name, state,
                    last_attempt_at, last_attempt_status, checked_at
             FROM control_tower.scheduler_jobs
             WHERE active = true
-            ORDER BY scheduler_name
-        """)
-        return cur.fetchall()
+              AND gcp_project = ANY(%s)
+            ORDER BY gcp_project, scheduler_name, region
+        """, (MONITORED_PROJECTS,))
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            r["project_label"] = _project_label(r["gcp_project"])
+        return rows
 
 
 # ─── Logs (read live from Cloud Logging) ──────────────────────────────────────
@@ -232,7 +286,6 @@ def scheduler_jobs():
 # Jobs: entries of a chosen execution, defaulting to the latest (last 2 days).
 # Services: last 24 hours.
 
-LOG_PROJECT = os.environ.get("GCP_PROJECT", "seoai-479305")
 _LOG_TARGETS = {
     "job":     ("cloud_run_job",      "job_name",     timedelta(days=2)),
     "service": ("cloud_run_revision", "service_name", timedelta(hours=24)),
@@ -268,11 +321,10 @@ def _log_line(entry):
 
 
 @app.get("/api/logs/job/{name}/executions")
-def job_executions(name: str, region: str):
+def job_executions(name: str, region: str, project: str = None):
     """Every execution of this job from the same 2-day window the logs themselves
-    use — not a fixed count. A job that runs every 10 minutes should list all of
-    today's and yesterday's runs, however many that is; a job that runs weekly
-    should list just the one or two that fall in that window."""
+    use — not a fixed count."""
+    gcp_project = _resolve_project(project)
     if not _RUN_NAME.match(name) or not _RUN_NAME.match(region):
         raise HTTPException(400, "invalid job name or region")
     cutoff = datetime.now(timezone.utc) - _LOG_TARGETS["job"][2]
@@ -280,7 +332,7 @@ def job_executions(name: str, region: str):
     try:
         from google.cloud import run_v2
         client = run_v2.ExecutionsClient()
-        parent = f"projects/{LOG_PROJECT}/locations/{region}/jobs/{name}"
+        parent = f"projects/{gcp_project}/locations/{region}/jobs/{name}"
         execs = []
         for e in client.list_executions(parent=parent):  # API returns newest-first
             start = e.start_time or e.create_time
@@ -302,20 +354,24 @@ def job_executions(name: str, region: str):
 
 
 @app.get("/api/logs/{kind}/{name}")
-def logs(kind: str, name: str, execution: str = None, errors_only: bool = False, limit: int = 200):
+def logs(kind: str, name: str, region: str = None, project: str = None, execution: str = None, errors_only: bool = False, limit: int = 200):
+    gcp_project = _resolve_project(project)
     if kind not in _LOG_TARGETS or not _RUN_NAME.match(name):
         raise HTTPException(400, "unknown log target")
+    if region is not None and not _RUN_NAME.match(region):
+        raise HTTPException(400, "invalid region")
     if execution is not None and not _RUN_NAME.match(execution):
         raise HTTPException(400, "invalid execution name")
     resource_type, label, window = _LOG_TARGETS[kind]
     limit = max(1, min(limit, 500))
     since = (datetime.now(timezone.utc) - window).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = (f'resource.type="{resource_type}" AND resource.labels.{label}="{name}" '
+    loc_flt = f' AND resource.labels.location="{region}"' if region else ''
+    base = (f'resource.type="{resource_type}" AND resource.labels.{label}="{name}"{loc_flt} '
             f'AND timestamp>="{since}"')
 
     try:
         from google.cloud import logging as gcp_logging
-        client = gcp_logging.Client(project=LOG_PROJECT)
+        client = gcp_logging.Client(project=gcp_project)
         if kind == "job":
             if execution:
                 # A specific run was picked from the execution dropdown.
@@ -337,7 +393,7 @@ def logs(kind: str, name: str, execution: str = None, errors_only: bool = False,
         first_line = str(e).splitlines()[0] if str(e) else ""
         raise HTTPException(503, f"Logs unavailable: {type(e).__name__}: {first_line}")
 
-    return {"kind": kind, "name": name, "execution": execution,
+    return {"kind": kind, "project": gcp_project, "name": name, "region": region, "execution": execution,
             "since": since, "lines": lines}
 
 
@@ -357,21 +413,23 @@ def _normalize_endpoint_path(path):
 _TIMEOUT_CACHE = {}
 
 
-def _service_timeout(name):
+def _service_timeout(project, name, region=None):
     """The service's configured request timeout in seconds (default 300). Cloud Run
     often reports a timed-out request as a plain 500 that took about this long."""
-    if name not in _TIMEOUT_CACHE:
+    ckey = (project, name, region)
+    if ckey not in _TIMEOUT_CACHE:
         secs = 300
         try:
             from google.cloud import run_v2
-            for svc in run_v2.ServicesClient().list_services(parent=f"projects/{LOG_PROJECT}/locations/-"):
+            loc = region or "-"
+            for svc in run_v2.ServicesClient().list_services(parent=f"projects/{project}/locations/{loc}"):
                 if svc.name.split("/")[-1] == name:
                     secs = int(svc.template.timeout.total_seconds()) or 300
                     break
         except Exception:
             pass
-        _TIMEOUT_CACHE[name] = secs
-    return _TIMEOUT_CACHE[name]
+        _TIMEOUT_CACHE[ckey] = secs
+    return _TIMEOUT_CACHE[ckey]
 
 
 def _request_note(entry):
@@ -495,26 +553,29 @@ def _describe_errors(name, samples):
 
 
 @app.get("/api/services/{name}/endpoints")
-def service_endpoints(name: str, hours: int = 24):
+def service_endpoints(name: str, region: str = None, project: str = None, hours: int = 24):
     """Per-URL request/error breakdown for a Cloud Run service, read live from
     Cloud Logging — Cloud Run logs every request's URL and status on its own,
-    no app change needed. An aggregate error rate can hide one broken endpoint
-    inside otherwise-healthy traffic; this is how that's found."""
+    no app change needed."""
+    gcp_project = _resolve_project(project)
     if not _RUN_NAME.match(name):
         raise HTTPException(400, "invalid service name")
+    if region is not None and not _RUN_NAME.match(region):
+        raise HTTPException(400, "invalid region")
     hours = max(1, min(hours, 168))
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    flt = (f'resource.type="cloud_run_revision" AND resource.labels.service_name="{name}" '
+    loc_flt = f' AND resource.labels.location="{region}"' if region else ''
+    flt = (f'resource.type="cloud_run_revision" AND resource.labels.service_name="{name}"{loc_flt} '
            f'AND httpRequest.status>0 AND timestamp>="{since}"')
 
     try:
         from google.cloud import logging as gcp_logging
         from urllib.parse import urlparse
-        client = gcp_logging.Client(project=LOG_PROJECT)
+        client = gcp_logging.Client(project=gcp_project)
         by_path = {}
         trace_path, fail_traces = {}, set()   # request trace -> endpoint; traces of 5xx requests
         fail_windows = []                     # (start, end) of each 5xx request, for trace-less app errors
-        limit = _service_timeout(name)
+        limit = _service_timeout(gcp_project, name, region)
         for entry in client.list_entries(filter_=flt, order_by=gcp_logging.DESCENDING,
                                           max_results=2000, page_size=1000):
             req = entry.http_request or {}
@@ -611,24 +672,23 @@ _LOGS_CACHE = {}   # (service, path, hours) -> (fetched_at, lines); a re-open ne
 _LOGS_TTL = 120
 
 
-def _endpoint_logs(name, path, hours, limit=50):
+def _endpoint_logs(project, name, path, hours, region=None, limit=50):
     """Recent request logs for one (normalized) endpoint path — successes and
-    failures. A failed request (5xx) is paired with the reason it failed: Cloud
-    Run's own note, the app's ERROR line from the same trace, or the app lines
-    written while it ran."""
+    failures."""
     import time
     from google.cloud import logging as gcp_logging
     from urllib.parse import urlparse
-    ckey = (name, path, hours)
+    ckey = (project, name, region, path, hours)
     hit = _LOGS_CACHE.get(ckey)
     if hit and time.time() - hit[0] < _LOGS_TTL:
         return hit[1]
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = (f'resource.type="cloud_run_revision" AND resource.labels.service_name="{name}" '
+    loc_flt = f' AND resource.labels.location="{region}"' if region else ''
+    base = (f'resource.type="cloud_run_revision" AND resource.labels.service_name="{name}"{loc_flt} '
             f'AND timestamp>="{since}"')
-    client = gcp_logging.Client(project=LOG_PROJECT)
+    client = gcp_logging.Client(project=project)
     requests_ = []
-    limit_s = _service_timeout(name)
+    limit_s = _service_timeout(project, name, region)
     for entry in client.list_entries(filter_=base + " AND httpRequest.status>0",
                                      order_by=gcp_logging.DESCENDING, max_results=1000, page_size=1000):
         req = entry.http_request or {}
@@ -664,12 +724,15 @@ def _endpoint_logs(name, path, hours, limit=50):
 
 
 @app.get("/api/services/{name}/endpoints/logs")
-def service_endpoint_logs(name: str, path: str, hours: int = 24):
+def service_endpoint_logs(name: str, path: str, region: str = None, project: str = None, hours: int = 24):
+    gcp_project = _resolve_project(project)
     if not _RUN_NAME.match(name):
         raise HTTPException(400, "invalid service name")
+    if region is not None and not _RUN_NAME.match(region):
+        raise HTTPException(400, "invalid region")
     hours = max(1, min(hours, 168))
     try:
-        return {"path": path, "since_hours": hours, "lines": _endpoint_logs(name, path, hours)}
+        return {"path": path, "since_hours": hours, "lines": _endpoint_logs(gcp_project, name, path, hours, region)}
     except Exception as e:
         first_line = str(e).splitlines()[0] if str(e) else ""
         raise HTTPException(503, f"Endpoint logs unavailable: {type(e).__name__}: {first_line}")
